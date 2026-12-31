@@ -1,0 +1,134 @@
+# `ktx2_dds` — Pure Blood Zero-Alloc Khronos KTX2 & Microsoft DDS / DX10 GPU Texture Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ktx2-dds@v0.1.0 --name ktx2_dds` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation binary codec for the two industry-standard GPU texture container
+formats (**Vulkan, DirectX, WebGPU, OpenGL, Unreal, Unity, Bevy**) in pure **Blood `v0.0.26`**,
+inspired by `BVE-Reborn/ktx2` (`ktx2 0.5.0`) and `cwfitzgerald/ddsfile` (`ddsfile 0.6.0`).
+
+Supported container formats:
+
+- **Khronos KTX2 (`ktx2.blood`):**
+  - 12-byte magic `\xABKTX 20\xBB\r\n\x1A\n`, 80-byte `Ktx2Header`, 24-byte Level Index (`max(1, level_count)`), 1D/2D/3D volumes, cubemaps (`face_count = 6`), texture arrays (`layer_count`), and supercompression schemes (`None`, `BasisLz`, `Zstandard`, `Zlib`, vendor IDs).
+  - Full Khronos Data Format Descriptor (**DFD v1.3**) streaming (`DfdBlockIter`, `BasicDfdView`, `BasicDfdHeader`, `DfdSampleIter`, multi-block & vendor extension blocks, safe guard against `raw == 255` overflow on block dims and sample bit lengths).
+  - Key/Value Data (**KVD**) streaming (`KvdIter`, `find_kvd`) with strict NUL separator and 4-byte zero padding validation, plus Supercompression Global Data (**SGD**) access (`sgd_bytes`).
+  - Vulkan `VkFormat` constants and block/mip byte-size calculator (`vk_format_info`, `ktx2_level_byte_size` for uncompressed, BC1–BC7, ETC2/EAC, and ASTC `4×4`..`12×12`).
+  - Canonical `Ktx2Writer` over `std.bytes.Bytes` emitting spec-compliant KTX2 v2.0 files (auto-generated or custom Basic DFD, UTF-8 lexicographically sorted KVD with 4B zero padding, 8B-aligned SGD, and `lcm(block_bytes, 4)`-aligned mip levels stored smallest-to-largest).
+- **Microsoft DirectDraw Surface / DX10 (`dds.blood`):**
+  - `"DDS "` (`0x20534444`) magic, 124-byte `DdsHeader`, 32-byte `DdsPixelFormat` (FourCC `DXT1`–`DXT5`, `ATI1`/`ATI2`, `BC4U`/`BC4S`, `BC5U`/`BC5S`, `DX10`, D3D float/packed FourCCs, and RGB/alpha/luminance bitmasks), and 20-byte `DdsHeaderDx10` (`DxgiFormat`, `D3D10ResourceDimension`, `misc_flag`, `array_size`, `AlphaMode`).
+  - Complete `DxgiFormat` (`0..=115`, `130..=132`, and NVIDIA ASTC `4×4`..`12×12`) and `D3DFormat` (37 legacy formats) tables with exact pitch, block-size, `mip_byte_size`, and `dds_array_stride` math down to `1×1` mipmaps.
+  - Zero-allocation `DdsView` providing O(1)/bounded `layer_data(layer_idx)` and `mip_data(layer_idx, mip_idx)` slices without heap allocations.
+  - Canonical `DdsWriter` (`new_d3d` & `new_dxgi`) for legacy D3D and modern DX10 textures, mip chains, arrays, cubemaps, cubemap arrays, and 3D volumes.
+
+Design highlights:
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), zero disk/network I/O — runs identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation reads:** `Ktx2View`, `LevelIter`, `DfdBlockIter`, `BasicDfdView`, `DfdSampleIter`, `KvdIter`, and `DdsView` are all `@derive(Copy)` and perform **0 heap allocations** — proven by `@budget(max_heap_allocs: 0)` unit tests and across the full 240 KiB 12-texture benchmark fixture in the Blood BIR VM.
+- **Overflow-safe & fuzz-hardened:** All section offsets, level index sizes, DFD block sizes, KVD padding, DX10 cubemap layer counts, and mip stride computations use checked `u64` arithmetic with zero traps on arbitrary or mutated bytes.
+
+## Installation
+
+Add `ktx2_dds` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_gpu_asset_loader"
+    src: "."
+    deps: [
+        Dep { name: "ktx2_dds", git: "https://github.com/Blood-Libs/ktx2-dds", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc Khronos KTX2 Parsing
+
+```blood
+let view: ktx2_dds.Ktx2View = ktx2_dds.Ktx2View.parse(ktx2_bytes)?
+let hdr: ktx2_dds.Ktx2Header = view.header()
+
+if view.basic_dfd()? is .Some(dfd) {
+    let sit: ktx2_dds.DfdSampleIter = dfd.samples()
+    loop {
+        let .Some(sample) = sit.next()? else { break }
+        let _ = (sample.channel_type, sample.bit_length)
+    }
+}
+
+let kit: ktx2_dds.KvdIter = view.kvd_entries()
+loop {
+    let .Some(kv) = kit.next()? else { break }
+    let _ = (kv.key.len(), kv.value.len())
+}
+
+let lit: ktx2_dds.LevelIter = view.levels()
+loop {
+    let .Some(lvl) = lit.next() else { break }
+    let _ = (lvl.index, lvl.data.len(), lvl.uncompressed_byte_length)
+}
+```
+
+### Zero-Alloc Microsoft DDS / DX10 Parsing
+
+```blood
+let dds: ktx2_dds.DdsView = ktx2_dds.DdsView.parse(dds_bytes)?
+let layers: u32 = dds.num_array_layers()
+let mips: u32 = dds.mip_map_count()
+
+let mip0: [u8] = dds.mip_data(0u32, 0u32)?
+let layer0_all_mips: [u8] = dds.layer_data(0u32)?
+let _ = (layers, mips, mip0.len(), layer0_all_mips.len())
+```
+
+### Writing Canonical KTX2 & DDS Files
+
+```blood
+// Canonical KTX2 v2.0 (sorted KVD, auto Basic DFD, aligned mip levels)
+let kcfg: ktx2_dds.Ktx2WriterConfig = ktx2_dds.Ktx2WriterConfig.texture_2d(
+    ktx2_dds.VK_FORMAT_BC7_UNORM_BLOCK, 128u32, 128u32,
+)
+let kw: ktx2_dds.Ktx2Writer = ktx2_dds.Ktx2Writer.new(kcfg)?
+kw.add_kvd("KTXwriter", "ktx2_dds 0.1.0\0")?
+kw.add_level(bc7_mip0_bytes, bc7_mip0_bytes.len())
+let ktx2_file: Vec<u8> = kw.finish()?
+
+// Canonical DX10 DDS Texture2DArray
+let dw: ktx2_dds.DdsWriter = ktx2_dds.DdsWriter.new_dxgi(
+    32u32, 32u32, .None, ktx2_dds.DxgiFormat { raw: ktx2_dds.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB },
+    .Some(3u32), .Some(4u32), false, .Texture2D, .Opaque, 0u32,
+)?
+dw.push_data(array_payload)?
+let dds_file: Vec<u8> = dw.finish()?
+```
+
+## Module Overview
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Zero-allocation `@derive(Copy, Eq, Show)` `TextureError` taxonomy + checked `u64` math & slice helpers |
+| `ktx2.blood` | `Ktx2Header`, `Ktx2View`, `LevelIter`, `DfdBlockIter`, `BasicDfdView`, `DfdSampleIter`, `KvdIter`, `SupercompressionScheme`, `VK_FORMAT_*` + `vk_format_info` / `ktx2_level_byte_size`, and canonical `Ktx2Writer` |
+| `dds.blood` | `DdsHeader`, `DdsPixelFormat`, `DdsHeaderDx10`, `DxgiFormat`, `D3DFormat`, `DdsFormat`, `dds_mip_byte_size`, `dds_array_stride`, zero-alloc `DdsView` (`layer_data`, `mip_data`), and canonical `DdsWriter` |
+| `ktx2_tests.blood` | 16 KTX2 unit & round-trip tests (2D/1D/3D/cubemap/array, BC7/ASTC/ETC2, DFD v1.3, multi-block DFD, KVD sort/padding, SGD 8B alignment, `level_count=0`, error & overflow rejection) |
+| `dds_tests.blood` | 16 DDS/DX10 unit & round-trip tests (DXT1/3/5, ATI1/2/BC4/5, RGB/L/A bitmasks, D3D float/packed FourCCs, DX10 BC7/RGBA16F/RGBA32F/ASTC/Arrays/Cubemaps/Volumes, error & bounds rejection) |
+| `property_tests.blood` | 6 tests: `@budget(max_heap_allocs: 0)` proofs for `Ktx2View` & `DdsView`, `std.Tape` round-trip suites, and zero-trap fuzzing |
+
+## Feature Parity vs Upstream (`BVE-Reborn/ktx2` `0.5.0` & `cwfitzgerald/ddsfile` `0.6.0`)
+
+| Feature | Status | Notes |
+|---|---|---|
+| KTX2 80B Header + Level Index + Bounds Validation | Full | Zero-alloc `Ktx2View`; checked `u64` arithmetic; handles `level_count == 0` |
+| KTX2 DFD v1.3 (`Basic` + unknown/vendor blocks + samples) | Beyond upstream | Zero-alloc streaming (`ktx2 0.5.0` allocates `Vec<Block>` and `Vec<SampleInformation>`); guards `raw == 255` texel dims & sample bit lengths |
+| KTX2 KVD + SGD | Full | Zero-alloc `KvdIter` with strict 4B zero-padding check + `find_kvd`; 8B-aligned SGD |
+| KTX2 Canonical Writer (`Ktx2Writer`) | Beyond upstream | `ktx2 0.5.0` is parser-only; `Ktx2Writer` emits full spec-compliant KTX2 v2.0 files |
+| DDS Legacy Header + `DDS_PIXELFORMAT` (FourCC & bitmasks) | Full | All 37 `D3DFormat`s + `ATI1`/`ATI2`/`BC4U`/`BC4S`/`BC5U`/`BC5S` FourCCs |
+| DDS DX10 Header + `DxgiFormat` (`BC1–BC7`, `ASTC`, HDR, arrays, cubemaps, volumes) | Full | Zero-alloc `DdsView` (`ddsfile 0.6.0` copies payload into `Vec<u8>` and boxes `dyn DataFormat`) |
+| DDS Random-Access `mip_data(layer, mip)` | Beyond upstream | Direct zero-alloc per-mip slicing in addition to `layer_data(layer)` |
+| DDS / DX10 Writer (`DdsWriter`) | Full | Both `new_d3d` and `new_dxgi` with exact payload length verification |
+
+## License
+
+Licensed under the Apache License, Version 2.0 (`LICENSE`). See `NOTICE.md` for upstream attributions.

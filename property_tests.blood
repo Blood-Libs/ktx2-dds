@@ -1,0 +1,497 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `Ktx2View` and `DdsView`,
+/// `std.Tape` round-trip property suites, and zero-trap fuzzing on arbitrary bytes.
+namespace ktx2_dds
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_ktx2_walk(buf: [u8]) -> u64 fails { TextureError } {
+    let view: Ktx2View = Ktx2View.parse(buf)?
+    let h: Ktx2Header = view.header()
+    let acc: u64 = h.vk_format.to_u64()
+        + h.type_size.to_u64()
+        + h.pixel_width.to_u64()
+        + h.pixel_height.to_u64()
+        + h.pixel_depth.to_u64()
+        + h.layer_count.to_u64()
+        + h.face_count.to_u64()
+        + h.level_count.to_u64()
+        + h.supercompression_scheme.to_raw().to_u64()
+
+    let bit: DfdBlockIter = view.dfd_blocks()
+    loop {
+        let .Some(blk) = bit.next()? else { break }
+        acc = acc + blk.header.vendor_id.to_u64() + blk.header.descriptor_block_size.to_u64()
+        if blk.as_basic()? is .Some(bv) {
+            acc = acc + bv.header.color_model.to_u64()
+                + bv.header.color_primaries.to_u64()
+                + bv.header.transfer_function.to_u64()
+                + bv.header.flags.to_u64()
+                + bv.header.texel_block_dims[0u64].to_u64()
+                + bv.header.bytes_planes[0u64].to_u64()
+            let sit: DfdSampleIter = bv.samples()
+            loop {
+                let .Some(s) = sit.next()? else { break }
+                acc = acc + s.bit_offset.to_u64() + s.bit_length.to_u64()
+                    + s.channel_type.to_u64() + s.qualifiers.to_u64()
+                    + s.lower.to_u64() + s.upper.to_u64()
+            }
+        }
+    }
+
+    let kit: KvdIter = view.kvd_entries()
+    loop {
+        let .Some(kv) = kit.next()? else { break }
+        acc = acc + kv.key.len() + kv.value.len()
+        let ki: u64 = 0u64
+        while ki < kv.key.len() {
+            acc = acc + kv.key[ki].to_u64()
+            ki += 1u64
+        }
+        let vi: u64 = 0u64
+        while vi < kv.value.len() {
+            acc = acc + kv.value[vi].to_u64()
+            vi += 1u64
+        }
+    }
+    if view.find_kvd("KTXwriter") is .Some(wval) {
+        acc = acc + wval.len()
+    }
+
+    let sgd: [u8] = view.sgd_bytes()
+    let si: u64 = 0u64
+    while si < sgd.len() {
+        acc = acc + sgd[si].to_u64()
+        si += 1u64
+    }
+
+    let lit: LevelIter = view.levels()
+    loop {
+        let .Some(lv) = lit.next() else { break }
+        acc = acc + lv.byte_offset + lv.byte_length + lv.uncompressed_byte_length
+        let di: u64 = 0u64
+        while di < lv.data.len() {
+            acc = acc + lv.data[di].to_u64()
+            di += 1u64
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_dds_walk(buf: [u8]) -> u64 fails { TextureError } {
+    let view: DdsView = DdsView.parse(buf)?
+    let acc: u64 = view.width().to_u64()
+        + view.height().to_u64()
+        + view.depth().to_u64()
+        + view.mip_map_count().to_u64()
+        + view.num_array_layers().to_u64()
+        + view.array_stride()?
+
+    if view.header10 is .Some(h10) {
+        acc = acc + h10.dxgi_format.raw.to_u64()
+            + h10.resource_dimension.to_raw().to_u64()
+            + h10.misc_flag.to_u64()
+            + h10.array_size.to_u64()
+            + h10.alpha_mode.to_raw().to_u64()
+    }
+    if view.dxgi_format() is .Some(dx) {
+        acc = acc + dx.raw.to_u64()
+    }
+    if view.d3d_format() is .Some(_) {
+        acc = acc + 1u64
+    }
+
+    let layers: u32 = view.num_array_layers()
+    let mips: u32 = view.mip_map_count()
+    let li: u32 = 0u32
+    while li < layers {
+        let ld: [u8] = view.layer_data(li)?
+        acc = acc + ld.len()
+        let mi: u32 = 0u32
+        while mi < mips {
+            let md: [u8] = view.mip_data(li, mi)?
+            let j: u64 = 0u64
+            while j < md.len() {
+                acc = acc + md[j].to_u64()
+                j += 1u64
+            }
+            mi += 1u32
+        }
+        li += 1u32
+    }
+    acc
+}
+
+test "budget_zero_alloc_ktx2_full_walk" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d_array(VK_FORMAT_BC7_UNORM_BLOCK, 16u32, 16u32, 2u32)
+    cfg.supercompression_scheme = .Zstandard
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    w.add_kvd("KTXwriter", "ktx2_dds-budget\0")?
+    w.add_kvd("KTXorientation", "rd\0")?
+    w.add_kvd("custom.tag", "abc")?
+    w.set_sgd([10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8])
+    let l0: Vec<u8> = Vec.with_capacity<u8>(512u64)
+    let i: u64 = 0u64
+    while i < 512u64 {
+        l0.push((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let l1: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    let j: u64 = 0u64
+    while j < 128u64 {
+        l1.push(((j * 3u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+    w.add_level(l0.view_of(), 512u64)
+    w.add_level(l1.view_of(), 128u64)
+    let raw: Vec<u8> = w.finish()?
+
+    let score: u64 = zero_alloc_ktx2_walk(raw.view_of())?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_dds_legacy_and_dx10_full_walk" {
+    let w1: DdsWriter = DdsWriter.new_d3d(16u32, 16u32, .None, .DXT1, .Some(4u32), 0u32)?
+    let d1: Vec<u8> = Vec.with_capacity<u8>(w1.expected_data_len())
+    let i: u64 = 0u64
+    while i < w1.expected_data_len() {
+        d1.push(((i * 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    w1.push_data(d1.view_of())?
+    let raw1: Vec<u8> = w1.finish()?
+    assert zero_alloc_dds_walk(raw1.view_of())? > 0u64
+
+    let w2: DdsWriter = DdsWriter.new_d3d(8u32, 8u32, .None, .A8B8G8R8, .Some(3u32), 0u32)?
+    let d2: Vec<u8> = Vec.with_capacity<u8>(w2.expected_data_len())
+    let j: u64 = 0u64
+    while j < w2.expected_data_len() {
+        d2.push(((j * 11u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+    w2.push_data(d2.view_of())?
+    let raw2: Vec<u8> = w2.finish()?
+    assert zero_alloc_dds_walk(raw2.view_of())? > 0u64
+
+    let w3: DdsWriter = DdsWriter.new_dxgi(
+        16u32, 16u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM },
+        .Some(3u32), .Some(4u32), false, .Texture2D, .Straight, 0u32,
+    )?
+    let d3: Vec<u8> = Vec.with_capacity<u8>(w3.expected_data_len())
+    let k: u64 = 0u64
+    while k < w3.expected_data_len() {
+        d3.push(((k * 13u64) & 0xFFu64).to_u8())
+        k += 1u64
+    }
+    w3.push_data(d3.view_of())?
+    let raw3: Vec<u8> = w3.finish()?
+    assert zero_alloc_dds_walk(raw3.view_of())? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Round-Trip Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ascii_key(mut t: std.Tape, suffix: u8) -> Vec<u8> {
+    let n: u64 = 2u64 + t.pick(10u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    out.push(48u8 + (suffix % 10u8))
+    out
+}
+
+test "prop_ktx2_writer_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let fmts: [u32; 4] = [
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_R8G8B8A8_SRGB,
+        VK_FORMAT_BC7_UNORM_BLOCK,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+    ]
+    for _ in 0u64..10u64 {
+        let fmt: u32 = fmts[t.pick(4u64)]
+        let w_px: u32 = (4u64 + t.pick(13u64)).to_u32()
+        let h_px: u32 = (4u64 + t.pick(13u64)).to_u32()
+        let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(fmt, w_px, h_px)
+        let scheme_pick: u64 = t.pick(4u64)
+        cfg.supercompression_scheme = SupercompressionScheme.from_raw(scheme_pick.to_u32())
+
+        let wr: Ktx2Writer = Ktx2Writer.new(cfg)?
+        let kv_n: u64 = t.pick(5u64)
+        let ki: u64 = 0u64
+        while ki < kv_n {
+            let k: Vec<u8> = draw_ascii_key(mut t, ki.to_u8())
+            let v: Vec<u8> = draw_bytes(mut t, 20u64)
+            wr.add_kvd(k.view_of(), v.view_of())?
+            ki += 1u64
+        }
+        let sgd: Vec<u8> = draw_bytes(mut t, 32u64)
+        if sgd.len() > 0u64 {
+            wr.set_sgd(sgd.view_of())
+        }
+
+        let mip_n: u64 = 1u64 + t.pick(4u64)
+        let expected_lvls: Vec<Vec<u8>> = []
+        let mi: u64 = 0u64
+        while mi < mip_n {
+            let len: u64 = 16u64 + t.pick(64u64)
+            let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+            let bi: u64 = 0u64
+            while bi < len {
+                buf.push(t.pick(256u64).to_u8())
+                bi += 1u64
+            }
+            wr.add_level(buf.view_of(), len)
+            expected_lvls.push(buf)
+            mi += 1u64
+        }
+
+        let encoded: Vec<u8> = wr.finish()?
+        let view: Ktx2View = Ktx2View.parse(encoded.view_of())?
+        assert view.header().vk_format == fmt
+        assert view.header().pixel_width == w_px
+        assert view.header().pixel_height == h_px
+        assert view.header().level_count == mip_n.to_u32()
+        assert slice_eq(view.sgd_bytes(), sgd.view_of())
+        if sgd.len() > 0u64 {
+            assert (view.header().sgd_byte_offset % 8u64) == 0u64
+        }
+
+        let idx: u64 = 0u64
+        while idx < mip_n {
+            let lv: LevelView = view.level(idx.to_u32())?
+            assert slice_eq(lv.data, expected_lvls[idx].view_of())
+            idx += 1u64
+        }
+        assert zero_alloc_ktx2_walk(encoded.view_of())? > 0u64
+    }
+}
+
+test "prop_dds_writer_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dxgi_fmts: [u32; 4] = [
+        DXGI_FORMAT_BC1_UNORM,
+        DXGI_FORMAT_BC7_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+    ]
+    let d3d_fmts: [D3DFormat; 3] = [.DXT1, .DXT5, .A8B8G8R8]
+    for _ in 0u64..10u64 {
+        let is_dx10: bool = t.pick(2u64) == 0u64
+        let w_px: u32 = (4u64 + t.pick(13u64)).to_u32()
+        let h_px: u32 = (4u64 + t.pick(13u64)).to_u32()
+        let mips: u32 = (1u64 + t.pick(3u64)).to_u32()
+
+        if is_dx10 {
+            let fmt: DxgiFormat = DxgiFormat { raw: dxgi_fmts[t.pick(4u64)] }
+            let layers: u32 = (1u64 + t.pick(3u64)).to_u32()
+            let wr: DdsWriter = DdsWriter.new_dxgi(
+                w_px, h_px, .None, fmt, .Some(mips), .Some(layers), false, .Texture2D, .Straight, 0u32,
+            )?
+            let body: Vec<u8> = Vec.with_capacity<u8>(wr.expected_data_len())
+            let bi: u64 = 0u64
+            while bi < wr.expected_data_len() {
+                body.push(((bi * 29u64 + w_px.to_u64()) & 0xFFu64).to_u8())
+                bi += 1u64
+            }
+            wr.push_data(body.view_of())?
+            let raw: Vec<u8> = wr.finish()?
+            let v: DdsView = DdsView.parse(raw.view_of())?
+            assert v.width() == w_px
+            assert v.height() == h_px
+            assert v.mip_map_count() == mips
+            assert v.num_array_layers() == layers
+            assert v.dxgi_format() == .Some(fmt)
+            assert zero_alloc_dds_walk(raw.view_of())? > 0u64
+        } else {
+            let fmt: D3DFormat = d3d_fmts[t.pick(3u64)]
+            let wr: DdsWriter = DdsWriter.new_d3d(w_px, h_px, .None, fmt, .Some(mips), 0u32)?
+            let body: Vec<u8> = Vec.with_capacity<u8>(wr.expected_data_len())
+            let bi: u64 = 0u64
+            while bi < wr.expected_data_len() {
+                body.push(((bi * 31u64 + h_px.to_u64()) & 0xFFu64).to_u8())
+                bi += 1u64
+            }
+            wr.push_data(body.view_of())?
+            let raw: Vec<u8> = wr.finish()?
+            let v: DdsView = DdsView.parse(raw.view_of())?
+            assert v.width() == w_px
+            assert v.height() == h_px
+            assert v.mip_map_count() == mips
+            assert v.d3d_format() == .Some(fmt)
+            assert zero_alloc_dds_walk(raw.view_of())? > 0u64
+        }
+    }
+}
+
+priv fn fuzz_try_ktx2(buf: [u8]) -> u64 {
+    zero_alloc_ktx2_walk(buf) catch {
+        TextureError.Truncated { .. }
+        | TextureError.IntegerOverflow
+        | TextureError.InvalidKtx2Magic
+        | TextureError.ZeroPixelWidth
+        | TextureError.InvalidFaceCount { .. }
+        | TextureError.InvalidDimensions { .. }
+        | TextureError.SectionOutOfBounds { .. }
+        | TextureError.InvalidDfdTotalSize { .. }
+        | TextureError.InvalidDfdBlockSize { .. }
+        | TextureError.InvalidDfdSampleLayout { .. }
+        | TextureError.InvalidTexelBlockDimension { .. }
+        | TextureError.InvalidSampleBitLength { .. }
+        | TextureError.InvalidKvdEntry { .. }
+        | TextureError.InvalidKvdKey
+        | TextureError.LevelOutOfBounds { .. }
+        | TextureError.InvalidDdsMagic { .. }
+        | TextureError.InvalidDdsHeaderSize { .. }
+        | TextureError.InvalidDdsPixelFormatSize { .. }
+        | TextureError.InvalidDxgiFormat { .. }
+        | TextureError.InvalidResourceDimension { .. }
+        | TextureError.InvalidAlphaMode { .. }
+        | TextureError.UnsupportedFormat
+        | TextureError.LayerOutOfBounds { .. }
+        | TextureError.MipOutOfBounds { .. }
+        | TextureError.DataOutOfBounds { .. }
+        | TextureError.InvalidWriterInput => 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn fuzz_try_dds(buf: [u8]) -> u64 {
+    let view: DdsView = DdsView.parse(buf) catch {
+        TextureError.Truncated { .. }
+        | TextureError.IntegerOverflow
+        | TextureError.InvalidDdsMagic { .. }
+        | TextureError.InvalidDdsHeaderSize { .. }
+        | TextureError.InvalidDdsPixelFormatSize { .. }
+        | TextureError.InvalidDxgiFormat { .. }
+        | TextureError.InvalidResourceDimension { .. }
+        | TextureError.InvalidAlphaMode { .. }
+        | TextureError.InvalidKtx2Magic
+        | TextureError.ZeroPixelWidth
+        | TextureError.InvalidFaceCount { .. }
+        | TextureError.InvalidDimensions { .. }
+        | TextureError.SectionOutOfBounds { .. }
+        | TextureError.InvalidDfdTotalSize { .. }
+        | TextureError.InvalidDfdBlockSize { .. }
+        | TextureError.InvalidDfdSampleLayout { .. }
+        | TextureError.InvalidTexelBlockDimension { .. }
+        | TextureError.InvalidSampleBitLength { .. }
+        | TextureError.InvalidKvdEntry { .. }
+        | TextureError.InvalidKvdKey
+        | TextureError.LevelOutOfBounds { .. }
+        | TextureError.UnsupportedFormat
+        | TextureError.LayerOutOfBounds { .. }
+        | TextureError.MipOutOfBounds { .. }
+        | TextureError.DataOutOfBounds { .. }
+        | TextureError.InvalidWriterInput => return 0u64,
+    }
+    let acc: u64 = view.width().to_u64() + view.height().to_u64() + view.num_array_layers().to_u64()
+    let l0: u64 = {
+        let sl: [u8] = view.layer_data(0u32)?
+        sl.len()
+    } catch {
+        TextureError.LayerOutOfBounds { .. }
+        | TextureError.UnsupportedFormat
+        | TextureError.IntegerOverflow
+        | TextureError.DataOutOfBounds { .. }
+        | TextureError.Truncated { .. }
+        | TextureError.InvalidKtx2Magic
+        | TextureError.ZeroPixelWidth
+        | TextureError.InvalidFaceCount { .. }
+        | TextureError.InvalidDimensions { .. }
+        | TextureError.SectionOutOfBounds { .. }
+        | TextureError.InvalidDfdTotalSize { .. }
+        | TextureError.InvalidDfdBlockSize { .. }
+        | TextureError.InvalidDfdSampleLayout { .. }
+        | TextureError.InvalidTexelBlockDimension { .. }
+        | TextureError.InvalidSampleBitLength { .. }
+        | TextureError.InvalidKvdEntry { .. }
+        | TextureError.InvalidKvdKey
+        | TextureError.LevelOutOfBounds { .. }
+        | TextureError.InvalidDdsMagic { .. }
+        | TextureError.InvalidDdsHeaderSize { .. }
+        | TextureError.InvalidDdsPixelFormatSize { .. }
+        | TextureError.InvalidDxgiFormat { .. }
+        | TextureError.InvalidResourceDimension { .. }
+        | TextureError.InvalidAlphaMode { .. }
+        | TextureError.MipOutOfBounds { .. }
+        | TextureError.InvalidWriterInput => 0u64,
+    }
+    acc + l0
+}
+
+test "fuzz_ktx2_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let wr: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8G8B8A8_UNORM, 4u32, 4u32))?
+    wr.add_kvd("KTXwriter", "fuzz")?
+    wr.add_level(Vec.with_capacity<u8>(0u64).view_of(), 0u64)
+    let base: Vec<u8> = wr.finish()?
+
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 180u64)
+        let _ = fuzz_try_ktx2(raw.view_of())
+
+        let mutated: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(6u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(mutated.len())
+            mutated[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc_len: u64 = t.pick(mutated.len() + 1u64)
+        let _ = fuzz_try_ktx2(mutated.view_of()[0u64..trunc_len])
+    }
+}
+
+test "fuzz_dds_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let wr: DdsWriter = DdsWriter.new_dxgi(
+        4u32, 4u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM },
+        .Some(2u32), .None, false, .Texture2D, .Straight, 0u32,
+    )?
+    let z: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        z.push(0u8)
+        i += 1u64
+    }
+    wr.push_data(z.view_of())?
+    let base: Vec<u8> = wr.finish()?
+
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 200u64)
+        let _ = fuzz_try_dds(raw.view_of())
+
+        let mutated: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(mutated.len())
+            mutated[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc_len: u64 = t.pick(mutated.len() + 1u64)
+        let _ = fuzz_try_dds(mutated.view_of()[0u64..trunc_len])
+    }
+}

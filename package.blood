@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation binary codec for Khronos KTX2 (`KTX 20`) and Microsoft
+/// DirectDraw Surface (DDS / DX10) GPU texture containers: full header, Level Index,
+/// Data Format Descriptor (DFD v1.3), Key/Value Data (KVD), Supercompression Global
+/// Data (SGD), DDS/DX10 headers, BC1–BC7/ASTC/ETC2/uncompressed layout math, zero-alloc
+/// streaming views (`Ktx2View`, `DdsView`), and canonical round-trip writers.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ktx2_dds"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

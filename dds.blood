@@ -1,0 +1,1431 @@
+/// Zero-allocation Microsoft DirectDraw Surface (DDS / DX10) container reader
+/// (`DdsView`, `DdsHeader`, `DdsPixelFormat`, `DdsHeaderDx10`, `DxgiFormat`, `D3DFormat`)
+/// and canonical DDS / DX10 writer (`DdsWriter`) over `std.bytes.Bytes`.
+///
+/// Implements full legacy Direct3D 9 DDS (`DDS_HEADER` 124B + `DDS_PIXELFORMAT` 32B) and
+/// DirectX 10+ DXGI extension (`DDS_HEADER_DXT10` 20B when FourCC == `"DX10"`), including:
+/// - Exact pitch, block-size, and mipmap byte-size math for BC1–BC7 (4×4 blocks), ASTC
+///   (4×4..12×12 blocks), packed YUV/RGBG, and uncompressed formats down to 1×1 mips
+/// - Zero-allocation `layer_data(layer_idx)` and `mip_data(layer_idx, mip_idx)` slices
+/// - Canonical `DdsWriter` for both legacy D3D (DXT1/DXT3/DXT5/RGBA8/BGRA8/etc.) and DX10
+///   (BC7/RGBA16F/Texture2DArray/Cubemap/Volume) containers
+namespace ktx2_dds
+
+/// 4-byte DDS file magic `"DDS "` as a little-endian `u32` (`0x20534444`).
+pub const DDS_MAGIC: u32 = 0x2053_4444u32
+
+/// Required value of `DDS_HEADER.dwSize` (`124`).
+pub const DDS_HEADER_SIZE: u32 = 124u32
+
+/// Required value of `DDS_PIXELFORMAT.dwSize` (`32`).
+pub const DDS_PIXELFORMAT_SIZE: u32 = 32u32
+
+/// Byte length of the optional `DDS_HEADER_DXT10` extension header (`20`).
+pub const DDS_HEADER_DX10_SIZE: u64 = 20u64
+
+/// Minimum valid DDS file length: 4B magic + 124B `DDS_HEADER` (`128`).
+pub const DDS_MIN_FILE_LEN: u64 = 128u64
+
+/// Minimum valid DDS DX10 file length: 4B magic + 124B header + 20B DX10 header (`148`).
+pub const DDS_DX10_MIN_FILE_LEN: u64 = 148u64
+
+// ---------------------------------------------------------------------------
+// DDS Header / PixelFormat / Caps / DX10 Flags & FourCC Constants
+// ---------------------------------------------------------------------------
+
+// DDSD_* header flags
+pub const DDSD_CAPS: u32 = 0x0000_0001u32
+pub const DDSD_HEIGHT: u32 = 0x0000_0002u32
+pub const DDSD_WIDTH: u32 = 0x0000_0004u32
+pub const DDSD_PITCH: u32 = 0x0000_0008u32
+pub const DDSD_PIXELFORMAT: u32 = 0x0000_1000u32
+pub const DDSD_MIPMAPCOUNT: u32 = 0x0002_0000u32
+pub const DDSD_LINEARSIZE: u32 = 0x0008_0000u32
+pub const DDSD_DEPTH: u32 = 0x0080_0000u32
+
+// DDPF_* pixel format flags
+pub const DDPF_ALPHA_PIXELS: u32 = 0x0000_0001u32
+pub const DDPF_ALPHA: u32 = 0x0000_0002u32
+pub const DDPF_FOURCC: u32 = 0x0000_0004u32
+pub const DDPF_RGB: u32 = 0x0000_0040u32
+pub const DDPF_YUV: u32 = 0x0000_0200u32
+pub const DDPF_LUMINANCE: u32 = 0x0002_0000u32
+
+// DDSCAPS_* flags
+pub const DDSCAPS_COMPLEX: u32 = 0x0000_0008u32
+pub const DDSCAPS_TEXTURE: u32 = 0x0000_1000u32
+pub const DDSCAPS_MIPMAP: u32 = 0x0040_0000u32
+
+// DDSCAPS2_* flags
+pub const DDSCAPS2_CUBEMAP: u32 = 0x0000_0200u32
+pub const DDSCAPS2_CUBEMAP_POSITIVEX: u32 = 0x0000_0400u32
+pub const DDSCAPS2_CUBEMAP_NEGATIVEX: u32 = 0x0000_0800u32
+pub const DDSCAPS2_CUBEMAP_POSITIVEY: u32 = 0x0000_1000u32
+pub const DDSCAPS2_CUBEMAP_NEGATIVEY: u32 = 0x0000_2000u32
+pub const DDSCAPS2_CUBEMAP_POSITIVEZ: u32 = 0x0000_4000u32
+pub const DDSCAPS2_CUBEMAP_NEGATIVEZ: u32 = 0x0000_8000u32
+pub const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0x0000_FC00u32
+pub const DDSCAPS2_VOLUME: u32 = 0x0020_0000u32
+
+// DX10 miscFlag
+pub const DDS_RESOURCE_MISC_TEXTURECUBE: u32 = 0x0000_0004u32
+
+// FourCC codes (little-endian u32)
+pub const FOURCC_NONE: u32 = 0u32
+pub const FOURCC_DXT1: u32 = 0x3154_5844u32 // "DXT1"
+pub const FOURCC_DXT2: u32 = 0x3254_5844u32 // "DXT2"
+pub const FOURCC_DXT3: u32 = 0x3354_5844u32 // "DXT3"
+pub const FOURCC_DXT4: u32 = 0x3454_5844u32 // "DXT4"
+pub const FOURCC_DXT5: u32 = 0x3554_5844u32 // "DXT5"
+pub const FOURCC_ATI1: u32 = 0x3149_5441u32 // "ATI1" (BC4 UNORM)
+pub const FOURCC_ATI2: u32 = 0x3249_5441u32 // "ATI2" (BC5 UNORM)
+pub const FOURCC_BC4U: u32 = 0x5534_4342u32 // "BC4U"
+pub const FOURCC_BC4S: u32 = 0x5334_4342u32 // "BC4S"
+pub const FOURCC_BC5U: u32 = 0x5535_4342u32 // "BC5U"
+pub const FOURCC_BC5S: u32 = 0x5335_4342u32 // "BC5S"
+pub const FOURCC_DX10: u32 = 0x3031_5844u32 // "DX10"
+pub const FOURCC_RGBG: u32 = 0x4742_4752u32 // "RGBG"
+pub const FOURCC_GRGB: u32 = 0x4247_5247u32 // "GRGB"
+pub const FOURCC_UYVY: u32 = 0x5956_5955u32 // "UYVY"
+pub const FOURCC_YUY2: u32 = 0x3259_5559u32 // "YUY2"
+pub const FOURCC_D3DFMT_A16B16G16R16: u32 = 36u32
+pub const FOURCC_D3DFMT_Q16W16V16U16: u32 = 110u32
+pub const FOURCC_D3DFMT_R16F: u32 = 111u32
+pub const FOURCC_D3DFMT_G16R16F: u32 = 112u32
+pub const FOURCC_D3DFMT_A16B16G16R16F: u32 = 113u32
+pub const FOURCC_D3DFMT_R32F: u32 = 114u32
+pub const FOURCC_D3DFMT_G32R32F: u32 = 115u32
+pub const FOURCC_D3DFMT_A32B32G32R32F: u32 = 116u32
+pub const FOURCC_D3DFMT_CXV8U8: u32 = 117u32
+
+// ---------------------------------------------------------------------------
+// DX10 Resource Dimension & Alpha Mode Enums
+// ---------------------------------------------------------------------------
+
+/// `D3D10_RESOURCE_DIMENSION` stored in `DDS_HEADER_DXT10.resourceDimension`.
+@derive(Copy, Eq, Show)
+pub enum D3D10ResourceDimension {
+    Unknown
+    Buffer
+    Texture1D
+    Texture2D
+    Texture3D
+}
+
+@inline(always)
+pub fn D3D10ResourceDimension.from_raw(raw: u32) -> Option<D3D10ResourceDimension> {
+    match raw {
+        0u32 => .Some(.Unknown),
+        1u32 => .Some(.Buffer),
+        2u32 => .Some(.Texture1D),
+        3u32 => .Some(.Texture2D),
+        4u32 => .Some(.Texture3D),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn D3D10ResourceDimension.to_raw(d: D3D10ResourceDimension) -> u32 {
+    match d {
+        .Unknown => 0u32,
+        .Buffer => 1u32,
+        .Texture1D => 2u32,
+        .Texture2D => 3u32,
+        .Texture3D => 4u32,
+    }
+}
+
+/// Alpha mode stored in `DDS_HEADER_DXT10.miscFlags2`.
+@derive(Copy, Eq, Show)
+pub enum AlphaMode {
+    Unknown
+    Straight
+    PreMultiplied
+    Opaque
+    Custom
+}
+
+@inline(always)
+pub fn AlphaMode.from_raw(raw: u32) -> Option<AlphaMode> {
+    match raw {
+        0u32 => .Some(.Unknown),
+        1u32 => .Some(.Straight),
+        2u32 => .Some(.PreMultiplied),
+        3u32 => .Some(.Opaque),
+        4u32 => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn AlphaMode.to_raw(m: AlphaMode) -> u32 {
+    match m {
+        .Unknown => 0u32,
+        .Straight => 1u32,
+        .PreMultiplied => 2u32,
+        .Opaque => 3u32,
+        .Custom => 4u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DXGI Format Table (Full Parity with Microsoft DXGI + NVIDIA ASTC DDS)
+// ---------------------------------------------------------------------------
+
+/// `DXGI_FORMAT` enum value stored in `DDS_HEADER_DXT10.dxgiFormat`.
+///
+/// Wraps the canonical Microsoft `DXGI_FORMAT` `u32` ID (including standard `0..=115`,
+/// `130..=132`, and NVIDIA DDS ASTC `133..=187` extensions).
+@derive(Copy, Eq, Show)
+pub struct DxgiFormat {
+    pub raw: u32
+}
+
+// Key DXGI_FORMAT constants
+pub const DXGI_FORMAT_UNKNOWN: u32 = 0u32
+pub const DXGI_FORMAT_R32G32B32A32_TYPELESS: u32 = 1u32
+pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2u32
+pub const DXGI_FORMAT_R32G32B32A32_UINT: u32 = 3u32
+pub const DXGI_FORMAT_R32G32B32A32_SINT: u32 = 4u32
+pub const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6u32
+pub const DXGI_FORMAT_R16G16B16A16_TYPELESS: u32 = 9u32
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10u32
+pub const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11u32
+pub const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12u32
+pub const DXGI_FORMAT_R16G16B16A16_SNORM: u32 = 13u32
+pub const DXGI_FORMAT_R16G16B16A16_SINT: u32 = 14u32
+pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16u32
+pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24u32
+pub const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26u32
+pub const DXGI_FORMAT_R8G8B8A8_TYPELESS: u32 = 27u32
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28u32
+pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29u32
+pub const DXGI_FORMAT_R8G8B8A8_UINT: u32 = 30u32
+pub const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31u32
+pub const DXGI_FORMAT_R8G8B8A8_SINT: u32 = 32u32
+pub const DXGI_FORMAT_R16G16_FLOAT: u32 = 34u32
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 35u32
+pub const DXGI_FORMAT_D32_FLOAT: u32 = 40u32
+pub const DXGI_FORMAT_R32_FLOAT: u32 = 41u32
+pub const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45u32
+pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49u32
+pub const DXGI_FORMAT_R16_FLOAT: u32 = 54u32
+pub const DXGI_FORMAT_D16_UNORM: u32 = 55u32
+pub const DXGI_FORMAT_R16_UNORM: u32 = 56u32
+pub const DXGI_FORMAT_R8_UNORM: u32 = 61u32
+pub const DXGI_FORMAT_A8_UNORM: u32 = 65u32
+pub const DXGI_FORMAT_R1_UNORM: u32 = 66u32
+pub const DXGI_FORMAT_R9G9B9E5_SHAREDEXP: u32 = 67u32
+pub const DXGI_FORMAT_R8G8_B8G8_UNORM: u32 = 68u32
+pub const DXGI_FORMAT_G8R8_G8B8_UNORM: u32 = 69u32
+pub const DXGI_FORMAT_BC1_TYPELESS: u32 = 70u32
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71u32
+pub const DXGI_FORMAT_BC1_UNORM_SRGB: u32 = 72u32
+pub const DXGI_FORMAT_BC2_TYPELESS: u32 = 73u32
+pub const DXGI_FORMAT_BC2_UNORM: u32 = 74u32
+pub const DXGI_FORMAT_BC2_UNORM_SRGB: u32 = 75u32
+pub const DXGI_FORMAT_BC3_TYPELESS: u32 = 76u32
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77u32
+pub const DXGI_FORMAT_BC3_UNORM_SRGB: u32 = 78u32
+pub const DXGI_FORMAT_BC4_TYPELESS: u32 = 79u32
+pub const DXGI_FORMAT_BC4_UNORM: u32 = 80u32
+pub const DXGI_FORMAT_BC4_SNORM: u32 = 81u32
+pub const DXGI_FORMAT_BC5_TYPELESS: u32 = 82u32
+pub const DXGI_FORMAT_BC5_UNORM: u32 = 83u32
+pub const DXGI_FORMAT_BC5_SNORM: u32 = 84u32
+pub const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85u32
+pub const DXGI_FORMAT_B5G5R5A1_UNORM: u32 = 86u32
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+pub const DXGI_FORMAT_B8G8R8X8_UNORM: u32 = 88u32
+pub const DXGI_FORMAT_B8G8R8A8_TYPELESS: u32 = 90u32
+pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91u32
+pub const DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: u32 = 93u32
+pub const DXGI_FORMAT_BC6H_TYPELESS: u32 = 94u32
+pub const DXGI_FORMAT_BC6H_UF16: u32 = 95u32
+pub const DXGI_FORMAT_BC6H_SF16: u32 = 96u32
+pub const DXGI_FORMAT_BC7_TYPELESS: u32 = 97u32
+pub const DXGI_FORMAT_BC7_UNORM: u32 = 98u32
+pub const DXGI_FORMAT_BC7_UNORM_SRGB: u32 = 99u32
+pub const DXGI_FORMAT_B4G4R4A4_UNORM: u32 = 115u32
+pub const DXGI_FORMAT_ASTC_4X4_UNORM: u32 = 134u32
+pub const DXGI_FORMAT_ASTC_4X4_UNORM_SRGB: u32 = 135u32
+pub const DXGI_FORMAT_ASTC_6X6_UNORM: u32 = 150u32
+pub const DXGI_FORMAT_ASTC_8X8_UNORM: u32 = 162u32
+pub const DXGI_FORMAT_ASTC_12X12_UNORM: u32 = 186u32
+
+/// True if `raw` is a valid DXGI format code supported by `ddsfile 0.6.0`.
+@inline(always)
+pub fn DxgiFormat.is_known_raw(raw: u32) -> bool {
+    if raw <= 115u32 {
+        return true
+    }
+    if raw >= 130u32 && raw <= 132u32 {
+        return true
+    }
+    if raw == 0xFFFF_FFFFu32 {
+        return true
+    }
+    // NVIDIA ASTC non-standard codes: 133..=187 except 136,140,144,148,152,156,160,164,168,172,176,180,184
+    if raw >= 133u32 && raw <= 187u32 {
+        return ((raw - 133u32) % 4u32) != 3u32
+    }
+    false
+}
+
+/// Construct a validated `DxgiFormat` from its raw `u32` wire code.
+@inline(always)
+pub fn DxgiFormat.from_raw(raw: u32) -> Option<DxgiFormat> {
+    if DxgiFormat.is_known_raw(raw) {
+        .Some(DxgiFormat { raw })
+    } else {
+        .None
+    }
+}
+
+/// Bits per pixel for uncompressed/packed DXGI formats, or `.None` for block-compressed/planar.
+pub fn DxgiFormat.bits_per_pixel(f: DxgiFormat) -> Option<u8> {
+    let r: u32 = f.raw
+    if r >= 1u32 && r <= 4u32 {
+        return .Some(128u8)
+    }
+    if r >= 5u32 && r <= 8u32 {
+        return .Some(96u8)
+    }
+    if (r >= 9u32 && r <= 22u32) || r == 102u32 {
+        return .Some(64u8)
+    }
+    if (r >= 23u32 && r <= 47u32)
+        || r == 67u32
+        || (r >= 87u32 && r <= 93u32)
+        || r == 100u32
+        || r == 101u32
+        || r == 108u32
+        || r == 109u32
+    {
+        return .Some(32u8)
+    }
+    if (r >= 48u32 && r <= 59u32)
+        || r == 68u32
+        || r == 69u32
+        || r == 85u32
+        || r == 86u32
+        || r == 107u32
+        || r == 114u32
+        || r == 115u32
+    {
+        return .Some(16u8)
+    }
+    if (r >= 60u32 && r <= 65u32) || r == 111u32 || r == 112u32 || r == 113u32 {
+        return .Some(8u8)
+    }
+    if r == 66u32 {
+        return .Some(1u8)
+    }
+    .None
+}
+
+/// Block size in bytes for block-compressed DXGI formats (`8` for BC1/BC4, `16` for BC2/3/5/6H/7/ASTC).
+pub fn DxgiFormat.block_size(f: DxgiFormat) -> Option<u32> {
+    let r: u32 = f.raw
+    if (r >= 70u32 && r <= 72u32) || (r >= 79u32 && r <= 81u32) {
+        return .Some(8u32)
+    }
+    if (r >= 73u32 && r <= 78u32)
+        || (r >= 82u32 && r <= 84u32)
+        || (r >= 94u32 && r <= 99u32)
+    {
+        return .Some(16u32)
+    }
+    if r >= 133u32 && r <= 187u32 && ((r - 133u32) % 4u32) != 3u32 {
+        return .Some(16u32)
+    }
+    .None
+}
+
+/// Block footprint `(width, height)` in pixels for block-compressed DXGI formats.
+pub fn DxgiFormat.block_dimensions(f: DxgiFormat) -> Option<(u32, u32)> {
+    let r: u32 = f.raw
+    if (r >= 70u32 && r <= 84u32) || (r >= 94u32 && r <= 99u32) || (r >= 133u32 && r <= 135u32) {
+        return .Some((4u32, 4u32))
+    }
+    if r >= 137u32 && r <= 187u32 && ((r - 133u32) % 4u32) != 3u32 {
+        let group: u32 = (r - 133u32) / 4u32
+        return match group {
+            1u32 => .Some((5u32, 4u32)),
+            2u32 => .Some((5u32, 5u32)),
+            3u32 => .Some((6u32, 5u32)),
+            4u32 => .Some((6u32, 6u32)),
+            5u32 => .Some((8u32, 5u32)),
+            6u32 => .Some((8u32, 6u32)),
+            7u32 => .Some((8u32, 8u32)),
+            8u32 => .Some((10u32, 5u32)),
+            9u32 => .Some((10u32, 6u32)),
+            10u32 => .Some((10u32, 8u32)),
+            11u32 => .Some((10u32, 10u32)),
+            12u32 => .Some((12u32, 10u32)),
+            13u32 => .Some((12u32, 12u32)),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// Number of pixel rows per pitch row (`block_height` for compressed, `1` for uncompressed).
+@inline(always)
+pub fn DxgiFormat.pitch_height(f: DxgiFormat) -> u32 {
+    match f.block_dimensions() {
+        .Some((_, bh)) => bh,
+        .None => 1u32,
+    }
+}
+
+/// Bytes per row (or block row for compressed formats) at pixel `width`.
+pub fn DxgiFormat.pitch(f: DxgiFormat, width: u32) -> Option<u64> {
+    if f.raw == DXGI_FORMAT_R8G8_B8G8_UNORM || f.raw == DXGI_FORMAT_G8R8_G8B8_UNORM {
+        let pairs: u64 = (width.to_u64() + 1u64) >> 1u64
+        return .Some(pairs * 4u64)
+    }
+    if f.bits_per_pixel() is .Some(bpp) {
+        let .Some(bits) = checked_mul_opt(width.to_u64(), bpp.to_u64()) else { return .None }
+        return .Some(div_ceil_u64(bits, 8u64))
+    }
+    let .Some((bw, _)) = f.block_dimensions() else { return .None }
+    let .Some(bs) = f.block_size() else { return .None }
+    let blocks_x: u64 = div_ceil_u32(width, bw).to_u64()
+    let clamped: u64 = if blocks_x == 0u64 { 1u64 } else { blocks_x }
+    checked_mul_opt(clamped, bs.to_u64())
+}
+
+/// Exact byte size of a single mip level with dimensions `(width, height, depth)` for `DxgiFormat`.
+pub fn DxgiFormat.mip_byte_size(f: DxgiFormat, width: u32, height: u32, depth: u32) -> Option<u64> {
+    let .Some(p) = f.pitch(width) else { return .None }
+    let ph: u32 = f.pitch_height()
+    let rows: u64 = div_ceil_u32(height, ph).to_u64()
+    let rows_clamped: u64 = if rows == 0u64 { 1u64 } else { rows }
+    let d: u64 = if depth == 0u32 { 1u64 } else { depth.to_u64() }
+    let .Some(slice_sz) = checked_mul_opt(p, rows_clamped) else { return .None }
+    checked_mul_opt(slice_sz, d)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Direct3D 9 Format Table (`D3DFormat`)
+// ---------------------------------------------------------------------------
+
+/// Legacy Direct3D 9 pixel format identified by FourCC or RGB/luminance/alpha bitmasks.
+@derive(Copy, Eq, Show)
+pub enum D3DFormat {
+    A8B8G8R8
+    G16R16
+    A2B10G10R10
+    A1R5G5B5
+    R5G6B5
+    A8
+    A8R8G8B8
+    X8R8G8B8
+    X8B8G8R8
+    A2R10G10B10
+    R8G8B8
+    X1R5G5B5
+    A4R4G4B4
+    X4R4G4B4
+    A8R3G3B2
+    A8L8
+    L16
+    L8
+    A4L4
+    DXT1
+    DXT2
+    DXT3
+    DXT4
+    DXT5
+    R8G8_B8G8
+    G8R8_G8B8
+    A16B16G16R16
+    Q16W16V16U16
+    R16F
+    G16R16F
+    A16B16G16R16F
+    R32F
+    G32R32F
+    A32B32G32R32F
+    UYVY
+    YUY2
+    CXV8U8
+}
+
+pub fn D3DFormat.bits_per_pixel(f: D3DFormat) -> Option<u8> {
+    match f {
+        .A8 | .L8 | .A4L4 => .Some(8u8),
+        .A1R5G5B5 | .R5G6B5 | .X1R5G5B5 | .A4R4G4B4 | .X4R4G4B4 | .A8R3G3B2
+        | .A8L8 | .L16 | .R16F | .UYVY | .YUY2 | .CXV8U8 => .Some(16u8),
+        .R8G8B8 => .Some(24u8),
+        .A8B8G8R8 | .G16R16 | .A2B10G10R10 | .A8R8G8B8 | .X8R8G8B8 | .X8B8G8R8
+        | .A2R10G10B10 | .R8G8_B8G8 | .G8R8_G8B8 | .G16R16F | .R32F => .Some(32u8),
+        .A16B16G16R16 | .Q16W16V16U16 | .A16B16G16R16F | .G32R32F => .Some(64u8),
+        .A32B32G32R32F => .Some(128u8),
+        .DXT1 | .DXT2 | .DXT3 | .DXT4 | .DXT5 => .None,
+    }
+}
+
+@inline(always)
+pub fn D3DFormat.block_size(f: D3DFormat) -> Option<u32> {
+    match f {
+        .DXT1 => .Some(8u32),
+        .DXT2 | .DXT3 | .DXT4 | .DXT5 => .Some(16u32),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn D3DFormat.pitch_height(f: D3DFormat) -> u32 {
+    if f.block_size() is .Some(_) { 4u32 } else { 1u32 }
+}
+
+pub fn D3DFormat.pitch(f: D3DFormat, width: u32) -> Option<u64> {
+    if f == .R8G8_B8G8 || f == .G8R8_G8B8 {
+        return .Some(((width.to_u64() + 1u64) >> 1u64) * 4u64)
+    }
+    if f.bits_per_pixel() is .Some(bpp) {
+        let .Some(bits) = checked_mul_opt(width.to_u64(), bpp.to_u64()) else { return .None }
+        return .Some(div_ceil_u64(bits, 8u64))
+    }
+    if f.block_size() is .Some(bs) {
+        let bx: u64 = div_ceil_u32(width, 4u32).to_u64()
+        let clamped: u64 = if bx == 0u64 { 1u64 } else { bx }
+        return checked_mul_opt(clamped, bs.to_u64())
+    }
+    .None
+}
+
+pub fn D3DFormat.mip_byte_size(f: D3DFormat, width: u32, height: u32, depth: u32) -> Option<u64> {
+    let .Some(p) = f.pitch(width) else { return .None }
+    let ph: u32 = f.pitch_height()
+    let rows: u64 = div_ceil_u32(height, ph).to_u64()
+    let rows_clamped: u64 = if rows == 0u64 { 1u64 } else { rows }
+    let d: u64 = if depth == 0u32 { 1u64 } else { depth.to_u64() }
+    let .Some(slice_sz) = checked_mul_opt(p, rows_clamped) else { return .None }
+    checked_mul_opt(slice_sz, d)
+}
+
+pub fn D3DFormat.fourcc(f: D3DFormat) -> Option<u32> {
+    match f {
+        .DXT1 => .Some(FOURCC_DXT1),
+        .DXT2 => .Some(FOURCC_DXT2),
+        .DXT3 => .Some(FOURCC_DXT3),
+        .DXT4 => .Some(FOURCC_DXT4),
+        .DXT5 => .Some(FOURCC_DXT5),
+        .R8G8_B8G8 => .Some(FOURCC_RGBG),
+        .G8R8_G8B8 => .Some(FOURCC_GRGB),
+        .A16B16G16R16 => .Some(FOURCC_D3DFMT_A16B16G16R16),
+        .Q16W16V16U16 => .Some(FOURCC_D3DFMT_Q16W16V16U16),
+        .R16F => .Some(FOURCC_D3DFMT_R16F),
+        .G16R16F => .Some(FOURCC_D3DFMT_G16R16F),
+        .A16B16G16R16F => .Some(FOURCC_D3DFMT_A16B16G16R16F),
+        .R32F => .Some(FOURCC_D3DFMT_R32F),
+        .G32R32F => .Some(FOURCC_D3DFMT_G32R32F),
+        .A32B32G32R32F => .Some(FOURCC_D3DFMT_A32B32G32R32F),
+        .UYVY => .Some(FOURCC_UYVY),
+        .YUY2 => .Some(FOURCC_YUY2),
+        .CXV8U8 => .Some(FOURCC_D3DFMT_CXV8U8),
+        _ => .None,
+    }
+}
+
+pub fn D3DFormat.to_pixel_format(f: D3DFormat) -> DdsPixelFormat {
+    if f.fourcc() is .Some(fcc) {
+        return DdsPixelFormat {
+            size: DDS_PIXELFORMAT_SIZE,
+            flags: DDPF_FOURCC,
+            fourcc: fcc,
+            rgb_bit_count: 0u32,
+            r_bit_mask: 0u32,
+            g_bit_mask: 0u32,
+            b_bit_mask: 0u32,
+            a_bit_mask: 0u32,
+        }
+    }
+    let bpp: u32 = match f.bits_per_pixel() {
+        .Some(b) => b.to_u32(),
+        .None => 0u32,
+    }
+    match f {
+        .A8B8G8R8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x0000_00FFu32, g_bit_mask: 0x0000_FF00u32, b_bit_mask: 0x00FF_0000u32, a_bit_mask: 0xFF00_0000u32,
+        },
+        .A8R8G8B8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x00FF_0000u32, g_bit_mask: 0x0000_FF00u32, b_bit_mask: 0x0000_00FFu32, a_bit_mask: 0xFF00_0000u32,
+        },
+        .X8R8G8B8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x00FF_0000u32, g_bit_mask: 0x0000_FF00u32, b_bit_mask: 0x0000_00FFu32, a_bit_mask: 0u32,
+        },
+        .X8B8G8R8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x0000_00FFu32, g_bit_mask: 0x0000_FF00u32, b_bit_mask: 0x00FF_0000u32, a_bit_mask: 0u32,
+        },
+        .R8G8B8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 24u32,
+            r_bit_mask: 0x00FF_0000u32, g_bit_mask: 0x0000_FF00u32, b_bit_mask: 0x0000_00FFu32, a_bit_mask: 0u32,
+        },
+        .G16R16 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x0000_FFFFu32, g_bit_mask: 0xFFFF_0000u32, b_bit_mask: 0u32, a_bit_mask: 0u32,
+        },
+        .A2B10G10R10 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x0000_03FFu32, g_bit_mask: 0x000F_FC00u32, b_bit_mask: 0x3FF0_0000u32, a_bit_mask: 0xC000_0000u32,
+        },
+        .A2R10G10B10 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 32u32,
+            r_bit_mask: 0x3FF0_0000u32, g_bit_mask: 0x000F_FC00u32, b_bit_mask: 0x0000_03FFu32, a_bit_mask: 0xC000_0000u32,
+        },
+        .R5G6B5 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_F800u32, g_bit_mask: 0x0000_07E0u32, b_bit_mask: 0x0000_001Fu32, a_bit_mask: 0u32,
+        },
+        .A1R5G5B5 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_7C00u32, g_bit_mask: 0x0000_03E0u32, b_bit_mask: 0x0000_001Fu32, a_bit_mask: 0x0000_8000u32,
+        },
+        .X1R5G5B5 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_7C00u32, g_bit_mask: 0x0000_03E0u32, b_bit_mask: 0x0000_001Fu32, a_bit_mask: 0u32,
+        },
+        .A4R4G4B4 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_0F00u32, g_bit_mask: 0x0000_00F0u32, b_bit_mask: 0x0000_000Fu32, a_bit_mask: 0x0000_F000u32,
+        },
+        .X4R4G4B4 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_0F00u32, g_bit_mask: 0x0000_00F0u32, b_bit_mask: 0x0000_000Fu32, a_bit_mask: 0u32,
+        },
+        .A8R3G3B2 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_00E0u32, g_bit_mask: 0x0000_001Cu32, b_bit_mask: 0x0000_0003u32, a_bit_mask: 0x0000_FF00u32,
+        },
+        .A8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_ALPHA, fourcc: 0u32, rgb_bit_count: 8u32,
+            r_bit_mask: 0u32, g_bit_mask: 0u32, b_bit_mask: 0u32, a_bit_mask: 0x0000_00FFu32,
+        },
+        .L8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_LUMINANCE, fourcc: 0u32, rgb_bit_count: 8u32,
+            r_bit_mask: 0x0000_00FFu32, g_bit_mask: 0u32, b_bit_mask: 0u32, a_bit_mask: 0u32,
+        },
+        .L16 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_LUMINANCE, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_FFFFu32, g_bit_mask: 0u32, b_bit_mask: 0u32, a_bit_mask: 0u32,
+        },
+        .A8L8 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_LUMINANCE | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 16u32,
+            r_bit_mask: 0x0000_00FFu32, g_bit_mask: 0u32, b_bit_mask: 0u32, a_bit_mask: 0x0000_FF00u32,
+        },
+        .A4L4 => DdsPixelFormat {
+            size: 32u32, flags: DDPF_LUMINANCE | DDPF_ALPHA_PIXELS, fourcc: 0u32, rgb_bit_count: 8u32,
+            r_bit_mask: 0x0000_000Fu32, g_bit_mask: 0u32, b_bit_mask: 0u32, a_bit_mask: 0x0000_00F0u32,
+        },
+        _ => DdsPixelFormat {
+            size: 32u32, flags: DDPF_RGB, fourcc: 0u32, rgb_bit_count: bpp,
+            r_bit_mask: 0u32, g_bit_mask: 0u32, b_bit_mask: 0u32, a_bit_mask: 0u32,
+        },
+    }
+}
+
+/// Unified DDS format descriptor (either `DxgiFormat` or legacy `D3DFormat`).
+@derive(Copy, Eq, Show)
+pub enum DdsFormat {
+    Dxgi { pub format: DxgiFormat }
+    D3d { pub format: D3DFormat }
+}
+
+/// Compute exact byte size of a single mip level `(width, height, depth)` for any `DdsFormat`.
+pub fn dds_mip_byte_size(format: DdsFormat, width: u32, height: u32, depth: u32) -> Option<u64> {
+    match format {
+        .Dxgi { format: f } => f.mip_byte_size(width, height, depth),
+        .D3d { format: f } => f.mip_byte_size(width, height, depth),
+    }
+}
+
+/// Compute the byte stride of one full mipmap chain (`mip_count` levels) for a single DDS layer.
+pub fn dds_array_stride(
+    format: DdsFormat,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_count: u32,
+) -> Option<u64> {
+    let mips: u32 = if mip_count == 0u32 { 1u32 } else { mip_count }
+    let mw: u32 = width
+    let mh: u32 = height
+    let md: u32 = if depth == 0u32 { 1u32 } else { depth }
+    let stride: u64 = 0u64
+    let i: u32 = 0u32
+    while i < mips {
+        let .Some(sz) = dds_mip_byte_size(format, mw, mh, md) else { return .None }
+        if mw <= 1u32 && mh <= 1u32 && md <= 1u32 {
+            let rem: u64 = (mips - i).to_u64()
+            let .Some(tail) = checked_mul_opt(rem, sz) else { return .None }
+            return checked_add_opt(stride, tail)
+        }
+        let .Some(next_stride) = checked_add_opt(stride, sz) else { return .None }
+        stride = next_stride
+        mw = if mw > 1u32 { mw >> 1u32 } else { 1u32 }
+        mh = if mh > 1u32 { mh >> 1u32 } else { 1u32 }
+        md = if md > 1u32 { md >> 1u32 } else { 1u32 }
+        i += 1u32
+    }
+    .Some(stride)
+}
+
+// ---------------------------------------------------------------------------
+// DDS_PIXELFORMAT (32B), DDS_HEADER (124B), DDS_HEADER_DXT10 (20B)
+// ---------------------------------------------------------------------------
+
+/// 32-byte `DDS_PIXELFORMAT` embedded in `DDS_HEADER` (offsets `76..108` of the file).
+@derive(Copy, Eq, Show)
+pub struct DdsPixelFormat {
+    pub size: u32
+    pub flags: u32
+    pub fourcc: u32
+    pub rgb_bit_count: u32
+    pub r_bit_mask: u32
+    pub g_bit_mask: u32
+    pub b_bit_mask: u32
+    pub a_bit_mask: u32
+}
+
+@inline(always)
+pub fn DdsPixelFormat.has_fourcc(pf: DdsPixelFormat) -> bool {
+    (pf.flags & DDPF_FOURCC) != 0u32
+}
+
+@inline(always)
+pub fn DdsPixelFormat.is_dx10(pf: DdsPixelFormat) -> bool {
+    pf.has_fourcc() && pf.fourcc == FOURCC_DX10
+}
+
+@inline(always)
+pub fn DdsPixelFormat.has_rgb(pf: DdsPixelFormat) -> bool {
+    (pf.flags & DDPF_RGB) != 0u32
+}
+
+@inline(always)
+pub fn DdsPixelFormat.has_alpha(pf: DdsPixelFormat) -> bool {
+    (pf.flags & (DDPF_ALPHA_PIXELS | DDPF_ALPHA)) != 0u32
+}
+
+@inline(always)
+pub fn DdsPixelFormat.has_luminance(pf: DdsPixelFormat) -> bool {
+    (pf.flags & DDPF_LUMINANCE) != 0u32
+}
+
+/// Resolve legacy FourCC codes that map directly to `DxgiFormat` (paridade with `ddsfile 0.6.0`
+/// plus explicit `BC4U`/`BC4S`/`BC5U`/`BC5S` FourCC support).
+pub fn DdsPixelFormat.to_dxgi_format(pf: DdsPixelFormat) -> Option<DxgiFormat> {
+    if !pf.has_fourcc() {
+        return .None
+    }
+    match pf.fourcc {
+        0x3154_5844u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC1_UNORM_SRGB }), // DXT1
+        0x3354_5844u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC2_UNORM_SRGB }), // DXT3
+        0x3554_5844u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC3_UNORM_SRGB }), // DXT5
+        0x3149_5441u32 | 0x5534_4342u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC4_UNORM }), // ATI1 / BC4U
+        0x5334_4342u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC4_SNORM }), // BC4S
+        0x3249_5441u32 | 0x5535_4342u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC5_UNORM }), // ATI2 / BC5U
+        0x5335_4342u32 => .Some(DxgiFormat { raw: DXGI_FORMAT_BC5_SNORM }), // BC5S
+        _ => .None,
+    }
+}
+
+/// Resolve legacy `D3DFormat` from FourCC or RGB/luminance/alpha bitmasks.
+pub fn DdsPixelFormat.to_d3d_format(pf: DdsPixelFormat) -> Option<D3DFormat> {
+    if pf.has_fourcc() {
+        return match pf.fourcc {
+            0x3154_5844u32 => .Some(.DXT1),
+            0x3254_5844u32 => .Some(.DXT2),
+            0x3354_5844u32 => .Some(.DXT3),
+            0x3454_5844u32 => .Some(.DXT4),
+            0x3554_5844u32 => .Some(.DXT5),
+            0x4742_4752u32 => .Some(.R8G8_B8G8),
+            0x4247_5247u32 => .Some(.G8R8_G8B8),
+            36u32 => .Some(.A16B16G16R16),
+            110u32 => .Some(.Q16W16V16U16),
+            111u32 => .Some(.R16F),
+            112u32 => .Some(.G16R16F),
+            113u32 => .Some(.A16B16G16R16F),
+            114u32 => .Some(.R32F),
+            115u32 => .Some(.G32R32F),
+            116u32 => .Some(.A32B32G32R32F),
+            0x5956_5955u32 => .Some(.UYVY),
+            0x3259_5559u32 => .Some(.YUY2),
+            117u32 => .Some(.CXV8U8),
+            _ => .None,
+        }
+    }
+    let rgb: bool = pf.has_rgb()
+    let alpha: bool = pf.has_alpha()
+    let lum: bool = pf.has_luminance()
+    let bpp: u32 = pf.rgb_bit_count
+    let r: u32 = pf.r_bit_mask
+    let g: u32 = pf.g_bit_mask
+    let b: u32 = pf.b_bit_mask
+    let a: u32 = pf.a_bit_mask
+
+    if !lum && rgb && alpha {
+        if bpp == 32u32 && r == 0xFFu32 && g == 0xFF00u32 && b == 0x00FF_0000u32 && a == 0xFF00_0000u32 {
+            return .Some(.A8B8G8R8)
+        }
+        if bpp == 32u32 && r == 0x00FF_0000u32 && g == 0xFF00u32 && b == 0xFFu32 && a == 0xFF00_0000u32 {
+            return .Some(.A8R8G8B8)
+        }
+        if bpp == 32u32 && r == 0x3FFu32 && g == 0x000F_FC00u32 && b == 0x3FF0_0000u32 && (a == 0xC000_0000u32 || a == 0u32) {
+            return .Some(.A2B10G10R10)
+        }
+        if bpp == 32u32 && r == 0x3FF0_0000u32 && g == 0x000F_FC00u32 && b == 0x3FFu32 && a == 0xC000_0000u32 {
+            return .Some(.A2R10G10B10)
+        }
+        if bpp == 16u32 && r == 0x7C00u32 && g == 0x03E0u32 && b == 0x001Fu32 && a == 0x8000u32 {
+            return .Some(.A1R5G5B5)
+        }
+        if bpp == 16u32 && r == 0x0F00u32 && g == 0x00F0u32 && b == 0x000Fu32 && a == 0xF000u32 {
+            return .Some(.A4R4G4B4)
+        }
+        if bpp == 16u32 && r == 0x00E0u32 && g == 0x001Cu32 && b == 0x0003u32 && a == 0xFF00u32 {
+            return .Some(.A8R3G3B2)
+        }
+        return .None
+    }
+    if !lum && rgb && !alpha {
+        if bpp == 32u32 && r == 0x00FF_0000u32 && g == 0xFF00u32 && b == 0xFFu32 {
+            return .Some(.X8R8G8B8)
+        }
+        if bpp == 32u32 && r == 0xFFu32 && g == 0xFF00u32 && b == 0x00FF_0000u32 {
+            return .Some(.X8B8G8R8)
+        }
+        if bpp == 32u32 && r == 0xFFFFu32 && g == 0xFFFF_0000u32 && b == 0u32 {
+            return .Some(.G16R16)
+        }
+        if bpp == 24u32 && r == 0x00FF_0000u32 && g == 0xFF00u32 && b == 0xFFu32 {
+            return .Some(.R8G8B8)
+        }
+        if bpp == 16u32 && r == 0xF800u32 && g == 0x07E0u32 && b == 0x001Fu32 {
+            return .Some(.R5G6B5)
+        }
+        if bpp == 16u32 && r == 0x7C00u32 && g == 0x03E0u32 && b == 0x001Fu32 {
+            return .Some(.X1R5G5B5)
+        }
+        if bpp == 16u32 && r == 0x0F00u32 && g == 0x00F0u32 && b == 0x000Fu32 {
+            return .Some(.X4R4G4B4)
+        }
+        return .None
+    }
+    if !lum && !rgb && alpha {
+        if (bpp == 8u32 || bpp == 0u32) && a == 0xFFu32 {
+            return .Some(.A8)
+        }
+        return .None
+    }
+    if lum && !rgb {
+        if alpha && bpp == 16u32 && r == 0xFFu32 && a == 0xFF00u32 {
+            return .Some(.A8L8)
+        }
+        if !alpha && bpp == 16u32 && r == 0xFFFFu32 {
+            return .Some(.L16)
+        }
+        if !alpha && bpp == 8u32 && r == 0xFFu32 {
+            return .Some(.L8)
+        }
+        if alpha && bpp == 8u32 && r == 0x0Fu32 && a == 0xF0u32 {
+            return .Some(.A4L4)
+        }
+    }
+    .None
+}
+
+/// Decoded 124-byte `DDS_HEADER`.
+@derive(Copy, Eq, Show)
+pub struct DdsHeader {
+    pub size: u32
+    pub flags: u32
+    pub height: u32
+    pub width: u32
+    pub pitch_or_linear_size: u32
+    pub depth: u32
+    pub mip_map_count: u32
+    pub pixel_format: DdsPixelFormat
+    pub caps: u32
+    pub caps2: u32
+    pub caps3: u32
+    pub caps4: u32
+    pub reserved2: u32
+}
+
+/// Decoded 20-byte `DDS_HEADER_DXT10` extension header (present when `pixel_format.is_dx10()`).
+@derive(Copy, Eq, Show)
+pub struct DdsHeaderDx10 {
+    pub dxgi_format: DxgiFormat
+    pub resource_dimension: D3D10ResourceDimension
+    pub misc_flag: u32
+    pub array_size: u32
+    pub alpha_mode: AlphaMode
+}
+
+@inline(always)
+pub fn DdsHeaderDx10.is_cubemap(h10: DdsHeaderDx10) -> bool {
+    (h10.misc_flag & DDS_RESOURCE_MISC_TEXTURECUBE) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// DdsView — Zero-Allocation Validated DDS / DX10 Container View
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, zero-allocation validated view over a Microsoft DDS (legacy or DX10) buffer.
+@derive(Copy)
+pub struct DdsView {
+    pub header: DdsHeader
+    pub header10: Option<DdsHeaderDx10>
+    /// Raw texture payload bytes immediately following `DDS_HEADER` (and `DDS_HEADER_DXT10` if present).
+    pub data: [u8]
+}
+
+/// Parse and validate a DDS (legacy D3D or DX10) file buffer with zero heap allocations.
+pub fn DdsView.parse(bytes: [u8]) -> DdsView from { bytes } fails { TextureError } {
+    if bytes.len() < DDS_MIN_FILE_LEN {
+        fail .Truncated { needed: DDS_MIN_FILE_LEN, available: bytes.len() }
+    }
+    let magic: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != DDS_MAGIC {
+        fail .InvalidDdsMagic { found: magic }
+    }
+    let hdr_size: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    if hdr_size != DDS_HEADER_SIZE {
+        fail .InvalidDdsHeaderSize { found: hdr_size }
+    }
+    let pf_size: u32 = std.bytes.load_u32_le(bytes, 76u64)
+    if pf_size != DDS_PIXELFORMAT_SIZE {
+        fail .InvalidDdsPixelFormatSize { found: pf_size }
+    }
+
+    let pf: DdsPixelFormat = DdsPixelFormat {
+        size: pf_size,
+        flags: std.bytes.load_u32_le(bytes, 80u64),
+        fourcc: std.bytes.load_u32_le(bytes, 84u64),
+        rgb_bit_count: std.bytes.load_u32_le(bytes, 88u64),
+        r_bit_mask: std.bytes.load_u32_le(bytes, 92u64),
+        g_bit_mask: std.bytes.load_u32_le(bytes, 96u64),
+        b_bit_mask: std.bytes.load_u32_le(bytes, 100u64),
+        a_bit_mask: std.bytes.load_u32_le(bytes, 104u64),
+    }
+
+    let header: DdsHeader = DdsHeader {
+        size: hdr_size,
+        flags: std.bytes.load_u32_le(bytes, 8u64),
+        height: std.bytes.load_u32_le(bytes, 12u64),
+        width: std.bytes.load_u32_le(bytes, 16u64),
+        pitch_or_linear_size: std.bytes.load_u32_le(bytes, 20u64),
+        depth: std.bytes.load_u32_le(bytes, 24u64),
+        mip_map_count: std.bytes.load_u32_le(bytes, 28u64),
+        pixel_format: pf,
+        caps: std.bytes.load_u32_le(bytes, 108u64),
+        caps2: std.bytes.load_u32_le(bytes, 112u64),
+        caps3: std.bytes.load_u32_le(bytes, 116u64),
+        caps4: std.bytes.load_u32_le(bytes, 120u64),
+        reserved2: std.bytes.load_u32_le(bytes, 124u64),
+    }
+
+    let header10: Option<DdsHeaderDx10> = .None
+    let data_offset: u64 = DDS_MIN_FILE_LEN
+    if pf.is_dx10() {
+        if bytes.len() < DDS_DX10_MIN_FILE_LEN {
+            fail .Truncated { needed: DDS_DX10_MIN_FILE_LEN, available: bytes.len() }
+        }
+        let dxgi_raw: u32 = std.bytes.load_u32_le(bytes, 128u64)
+        let .Some(dxgi_format) = DxgiFormat.from_raw(dxgi_raw) else {
+            fail .InvalidDxgiFormat { raw: dxgi_raw }
+        }
+        let dim_raw: u32 = std.bytes.load_u32_le(bytes, 132u64)
+        let .Some(resource_dimension) = D3D10ResourceDimension.from_raw(dim_raw) else {
+            fail .InvalidResourceDimension { raw: dim_raw }
+        }
+        let misc_flag: u32 = std.bytes.load_u32_le(bytes, 136u64)
+        let array_size: u32 = std.bytes.load_u32_le(bytes, 140u64)
+        if (misc_flag & DDS_RESOURCE_MISC_TEXTURECUBE) != 0u32 && array_size > (std.u32.MAX / 6u32) {
+            fail .IntegerOverflow
+        }
+        let alpha_raw: u32 = std.bytes.load_u32_le(bytes, 144u64)
+        let .Some(alpha_mode) = AlphaMode.from_raw(alpha_raw) else {
+            fail .InvalidAlphaMode { raw: alpha_raw }
+        }
+        header10 = .Some(DdsHeaderDx10 {
+            dxgi_format,
+            resource_dimension,
+            misc_flag,
+            array_size,
+            alpha_mode,
+        })
+        data_offset = DDS_DX10_MIN_FILE_LEN
+    }
+
+    DdsView {
+        header,
+        header10,
+        data: bytes[data_offset..bytes.len()],
+    }
+}
+
+@inline(always)
+pub fn DdsView.width(v: DdsView) -> u32 {
+    v.header.width
+}
+
+@inline(always)
+pub fn DdsView.height(v: DdsView) -> u32 {
+    v.header.height
+}
+
+/// Depth of a volume texture, or `1` for non-volume textures (matches `ddsfile 0.6.0`).
+@inline(always)
+pub fn DdsView.depth(v: DdsView) -> u32 {
+    if (v.header.flags & DDSD_DEPTH) != 0u32 {
+        v.header.depth
+    } else {
+        1u32
+    }
+}
+
+/// Number of mipmap levels (`1` when `DDSD_MIPMAPCOUNT` is absent; matches `ddsfile 0.6.0`).
+@inline(always)
+pub fn DdsView.mip_map_count(v: DdsView) -> u32 {
+    if (v.header.flags & DDSD_MIPMAPCOUNT) != 0u32 {
+        v.header.mip_map_count
+    } else {
+        1u32
+    }
+}
+
+/// Resolve `DxgiFormat` from `header10` or unambiguous legacy FourCC (`DXT1/3/5`, `ATI1/2`, `BC4/5`).
+@inline(always)
+pub fn DdsView.dxgi_format(v: DdsView) -> Option<DxgiFormat> {
+    if v.header10 is .Some(h10) {
+        .Some(h10.dxgi_format)
+    } else {
+        v.header.pixel_format.to_dxgi_format()
+    }
+}
+
+/// Resolve legacy `D3DFormat` (returns `.None` for DX10 files, matching `ddsfile 0.6.0`).
+@inline(always)
+pub fn DdsView.d3d_format(v: DdsView) -> Option<D3DFormat> {
+    v.header.pixel_format.to_d3d_format()
+}
+
+/// Resolve unified `DdsFormat` (DXGI preferred, then legacy D3D).
+@inline(always)
+pub fn DdsView.format(v: DdsView) -> Option<DdsFormat> {
+    if v.dxgi_format() is .Some(dx) {
+        return .Some(.Dxgi { format: dx })
+    }
+    if v.d3d_format() is .Some(d3) {
+        return .Some(.D3d { format: d3 })
+    }
+    .None
+}
+
+@inline(always)
+pub fn DdsView.is_cubemap(v: DdsView) -> bool {
+    if v.header10 is .Some(h10) {
+        h10.is_cubemap()
+    } else {
+        (v.header.caps2 & DDSCAPS2_CUBEMAP) != 0u32
+    }
+}
+
+/// Total number of array layers including cubemap faces (`array_size * 6` for DX10 cubemaps,
+/// `6` for legacy cubemaps, `array_size` for DX10 arrays, `1` otherwise).
+@inline(always)
+pub fn DdsView.num_array_layers(v: DdsView) -> u32 {
+    if v.header10 is .Some(h10) {
+        if h10.is_cubemap() {
+            h10.array_size * 6u32
+        } else {
+            h10.array_size
+        }
+    } else if (v.header.caps2 & DDSCAPS2_CUBEMAP) != 0u32 {
+        6u32
+    } else {
+        1u32
+    }
+}
+
+/// Byte size of one array layer's full mipmap chain.
+pub fn DdsView.array_stride(v: DdsView) -> u64 fails { TextureError } {
+    let .Some(fmt) = v.format() else { fail .UnsupportedFormat }
+    let .Some(stride) = dds_array_stride(fmt, v.width(), v.height(), v.depth(), v.mip_map_count()) else {
+        fail .UnsupportedFormat
+    }
+    stride
+}
+
+/// Return the pixel dimensions `(w, h, d)` of mip level `mip_idx`.
+@inline(always)
+pub fn DdsView.mip_dimensions(v: DdsView, mip_idx: u32) -> (u32, u32, u32) {
+    if mip_idx >= 32u32 {
+        return (1u32, 1u32, 1u32)
+    }
+    let w: u32 = v.width() >> mip_idx
+    let h: u32 = v.height() >> mip_idx
+    let d: u32 = v.depth() >> mip_idx
+    (
+        if w == 0u32 { 1u32 } else { w },
+        if h == 0u32 { 1u32 } else { h },
+        if d == 0u32 { 1u32 } else { d },
+    )
+}
+
+/// Zero-allocation slice of all contiguous mipmap levels belonging to `layer_idx`.
+pub fn DdsView.layer_data(v: DdsView, layer_idx: u32) -> [u8] from { v } fails { TextureError } {
+    let total_layers: u32 = v.num_array_layers()
+    if layer_idx >= total_layers {
+        fail .LayerOutOfBounds { layer: layer_idx, total: total_layers }
+    }
+    let stride: u64 = v.array_stride()?
+    let offset: u64 = checked_mul_u64(layer_idx.to_u64(), stride)?
+    let end: u64 = checked_add_u64(offset, stride)?
+    if end > v.data.len() {
+        fail .DataOutOfBounds { offset, length: stride, available: v.data.len() }
+    }
+    v.data[offset..end]
+}
+
+/// Zero-allocation slice of a single mip level `(layer_idx, mip_idx)`.
+pub fn DdsView.mip_data(v: DdsView, layer_idx: u32, mip_idx: u32) -> [u8] from { v } fails { TextureError } {
+    let total_layers: u32 = v.num_array_layers()
+    if layer_idx >= total_layers {
+        fail .LayerOutOfBounds { layer: layer_idx, total: total_layers }
+    }
+    let total_mips: u32 = v.mip_map_count()
+    if mip_idx >= total_mips {
+        fail .MipOutOfBounds { mip: mip_idx, total: total_mips }
+    }
+    let .Some(fmt) = v.format() else { fail .UnsupportedFormat }
+    let stride: u64 = v.array_stride()?
+    let base: u64 = checked_mul_u64(layer_idx.to_u64(), stride)?
+
+    let mw: u32 = v.width()
+    let mh: u32 = v.height()
+    let md: u32 = v.depth()
+    let off: u64 = base
+    let i: u32 = 0u32
+    while i < mip_idx {
+        let .Some(sz) = dds_mip_byte_size(fmt, mw, mh, md) else { fail .UnsupportedFormat }
+        if mw <= 1u32 && mh <= 1u32 && md <= 1u32 {
+            let rem: u64 = (mip_idx - i).to_u64()
+            let skip: u64 = checked_mul_u64(rem, sz)?
+            off = checked_add_u64(off, skip)?
+            break
+        }
+        off = checked_add_u64(off, sz)?
+        mw = if mw > 1u32 { mw >> 1u32 } else { 1u32 }
+        mh = if mh > 1u32 { mh >> 1u32 } else { 1u32 }
+        md = if md > 1u32 { md >> 1u32 } else { 1u32 }
+        i += 1u32
+    }
+    let .Some(mip_len) = dds_mip_byte_size(fmt, mw, mh, md) else { fail .UnsupportedFormat }
+    let end: u64 = checked_add_u64(off, mip_len)?
+    if end > v.data.len() {
+        fail .DataOutOfBounds { offset: off, length: mip_len, available: v.data.len() }
+    }
+    v.data[off..end]
+}
+
+// ---------------------------------------------------------------------------
+// Canonical DDS / DX10 Writer (`DdsWriter`) over `std.bytes.Bytes`
+// ---------------------------------------------------------------------------
+
+/// Canonical Microsoft DDS (legacy D3D and DX10 extension) writer backed by `std.bytes.Bytes`.
+pub struct DdsWriter {
+    priv buf: std.bytes.Bytes
+    priv expected_data_len: u64
+    priv written_data_len: u64
+}
+
+priv fn write_dds_header(mut out: std.bytes.Bytes, h: DdsHeader) {
+    out.push_u32_le(DDS_MAGIC)
+    out.push_u32_le(DDS_HEADER_SIZE)
+    out.push_u32_le(h.flags)
+    out.push_u32_le(h.height)
+    out.push_u32_le(h.width)
+    out.push_u32_le(h.pitch_or_linear_size)
+    out.push_u32_le(h.depth)
+    out.push_u32_le(h.mip_map_count)
+    // reserved1[11]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    // DDS_PIXELFORMAT (32B)
+    out.push_u32_le(DDS_PIXELFORMAT_SIZE)
+    out.push_u32_le(h.pixel_format.flags)
+    out.push_u32_le(h.pixel_format.fourcc)
+    out.push_u32_le(h.pixel_format.rgb_bit_count)
+    out.push_u32_le(h.pixel_format.r_bit_mask)
+    out.push_u32_le(h.pixel_format.g_bit_mask)
+    out.push_u32_le(h.pixel_format.b_bit_mask)
+    out.push_u32_le(h.pixel_format.a_bit_mask)
+    // caps, caps2, caps3, caps4, reserved2
+    out.push_u32_le(h.caps)
+    out.push_u32_le(h.caps2)
+    out.push_u32_le(h.caps3)
+    out.push_u32_le(h.caps4)
+    out.push_u32_le(h.reserved2)
+}
+
+priv fn write_dds_header10(mut out: std.bytes.Bytes, h10: DdsHeaderDx10) {
+    out.push_u32_le(h10.dxgi_format.raw)
+    out.push_u32_le(h10.resource_dimension.to_raw())
+    out.push_u32_le(h10.misc_flag)
+    out.push_u32_le(h10.array_size)
+    out.push_u32_le(h10.alpha_mode.to_raw())
+}
+
+/// Create a `DdsWriter` for a legacy Direct3D 9 DDS texture (DXT1/DXT3/DXT5, RGBA8, BGRA8, etc.).
+pub fn DdsWriter.new_d3d(
+    width: u32,
+    height: u32,
+    depth: Option<u32>,
+    format: D3DFormat,
+    mip_map_count: Option<u32>,
+    caps2: u32,
+) -> DdsWriter fails { TextureError } {
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidWriterInput
+    }
+    let mml: u32 = match mip_map_count {
+        .Some(m) => if m == 0u32 { 1u32 } else { m },
+        .None => 1u32,
+    }
+    let d: u32 = match depth {
+        .Some(v) => v,
+        .None => 1u32,
+    }
+    let .Some(stride) = dds_array_stride(.D3d { format }, width, height, d, mml) else {
+        fail .UnsupportedFormat
+    }
+    let layers: u64 = if (caps2 & DDSCAPS2_CUBEMAP) != 0u32 { 6u64 } else { 1u64 }
+    let expected: u64 = checked_mul_u64(stride, layers)?
+
+    let flags: u32 = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT
+    let caps: u32 = DDSCAPS_TEXTURE
+    let raw_mips: u32 = 0u32
+    if mip_map_count is .Some(m) {
+        if m > 1u32 {
+            flags = flags | DDSD_MIPMAPCOUNT
+            caps = caps | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP
+            raw_mips = m
+        }
+    }
+    let raw_depth: u32 = 0u32
+    if depth is .Some(dv) {
+        if dv > 1u32 {
+            flags = flags | DDSD_DEPTH
+            caps = caps | DDSCAPS_COMPLEX
+            raw_depth = dv
+        }
+    }
+    if (caps2 & DDSCAPS2_CUBEMAP) != 0u32 {
+        caps = caps | DDSCAPS_COMPLEX
+    }
+
+    let .Some(pitch_u64) = format.pitch(width) else { fail .UnsupportedFormat }
+    let compressed: bool = format.block_size() is .Some(_)
+    let pitch_or_ls: u32 = if compressed {
+        flags = flags | DDSD_LINEARSIZE
+        let .Some(sz0) = format.mip_byte_size(width, height, d) else { fail .UnsupportedFormat }
+        if sz0 > std.u32.MAX.to_u64() { fail .IntegerOverflow }
+        sz0.to_u32()
+    } else {
+        flags = flags | DDSD_PITCH
+        if pitch_u64 > std.u32.MAX.to_u64() { fail .IntegerOverflow }
+        pitch_u64.to_u32()
+    }
+
+    let hdr: DdsHeader = DdsHeader {
+        size: DDS_HEADER_SIZE,
+        flags,
+        height,
+        width,
+        pitch_or_linear_size: pitch_or_ls,
+        depth: raw_depth,
+        mip_map_count: raw_mips,
+        pixel_format: format.to_pixel_format(),
+        caps,
+        caps2,
+        caps3: 0u32,
+        caps4: 0u32,
+        reserved2: 0u32,
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DDS_MIN_FILE_LEN + expected)
+    write_dds_header(mut buf, hdr)
+    DdsWriter {
+        buf,
+        expected_data_len: expected,
+        written_data_len: 0u64,
+    }
+}
+
+/// Create a `DdsWriter` for a DirectX 10+ DXGI DDS texture (`FourCC = "DX10"` + 20B `DdsHeaderDx10`).
+///
+/// `array_layers` is the total number of layers **including cubemap faces** (e.g. `6` for a
+/// single cubemap, `4` for a 4-layer `Texture2DArray`), matching `ddsfile::NewDxgiParams`.
+pub fn DdsWriter.new_dxgi(
+    width: u32,
+    height: u32,
+    depth: Option<u32>,
+    format: DxgiFormat,
+    mip_map_count: Option<u32>,
+    array_layers: Option<u32>,
+    is_cubemap: bool,
+    resource_dimension: D3D10ResourceDimension,
+    alpha_mode: AlphaMode,
+    caps2_in: u32,
+) -> DdsWriter fails { TextureError } {
+    if width == 0u32 || height == 0u32 || !DxgiFormat.is_known_raw(format.raw) {
+        fail .InvalidWriterInput
+    }
+    let mml: u32 = match mip_map_count {
+        .Some(m) => if m == 0u32 { 1u32 } else { m },
+        .None => 1u32,
+    }
+    let total_layers: u32 = match array_layers {
+        .Some(al) => al,
+        .None => if is_cubemap { 6u32 } else { 1u32 },
+    }
+    if total_layers == 0u32 || (is_cubemap && (total_layers % 6u32) != 0u32) {
+        fail .InvalidWriterInput
+    }
+    let d: u32 = match depth {
+        .Some(v) => v,
+        .None => 1u32,
+    }
+    let .Some(stride) = dds_array_stride(.Dxgi { format }, width, height, d, mml) else {
+        fail .UnsupportedFormat
+    }
+    let expected: u64 = checked_mul_u64(stride, total_layers.to_u64())?
+
+    let flags: u32 = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT
+    let caps: u32 = DDSCAPS_TEXTURE
+    let caps2: u32 = caps2_in
+    let raw_mips: u32 = 0u32
+    if mip_map_count is .Some(m) {
+        if m > 1u32 {
+            flags = flags | DDSD_MIPMAPCOUNT
+            caps = caps | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP
+            raw_mips = m
+        }
+    }
+    let raw_depth: u32 = 0u32
+    if depth is .Some(dv) {
+        if dv > 1u32 {
+            flags = flags | DDSD_DEPTH
+            caps = caps | DDSCAPS_COMPLEX
+            raw_depth = dv
+        }
+    }
+    if total_layers > 1u32 {
+        caps = caps | DDSCAPS_COMPLEX
+    }
+    if is_cubemap {
+        caps = caps | DDSCAPS_COMPLEX
+        caps2 = caps2 | DDSCAPS2_CUBEMAP | DDSCAPS2_CUBEMAP_ALLFACES
+    }
+
+    let .Some(pitch_u64) = format.pitch(width) else { fail .UnsupportedFormat }
+    let compressed: bool = format.block_size() is .Some(_)
+    let pitch_or_ls: u32 = if compressed {
+        flags = flags | DDSD_LINEARSIZE
+        let .Some(sz0) = format.mip_byte_size(width, height, d) else { fail .UnsupportedFormat }
+        if sz0 > std.u32.MAX.to_u64() { fail .IntegerOverflow }
+        sz0.to_u32()
+    } else {
+        flags = flags | DDSD_PITCH
+        if pitch_u64 > std.u32.MAX.to_u64() { fail .IntegerOverflow }
+        pitch_u64.to_u32()
+    }
+
+    let pf: DdsPixelFormat = DdsPixelFormat {
+        size: DDS_PIXELFORMAT_SIZE,
+        flags: DDPF_FOURCC,
+        fourcc: FOURCC_DX10,
+        rgb_bit_count: 0u32,
+        r_bit_mask: 0u32,
+        g_bit_mask: 0u32,
+        b_bit_mask: 0u32,
+        a_bit_mask: 0u32,
+    }
+    let hdr: DdsHeader = DdsHeader {
+        size: DDS_HEADER_SIZE,
+        flags,
+        height,
+        width,
+        pitch_or_linear_size: pitch_or_ls,
+        depth: raw_depth,
+        mip_map_count: raw_mips,
+        pixel_format: pf,
+        caps,
+        caps2,
+        caps3: 0u32,
+        caps4: 0u32,
+        reserved2: 0u32,
+    }
+    let h10: DdsHeaderDx10 = DdsHeaderDx10 {
+        dxgi_format: format,
+        resource_dimension,
+        misc_flag: if is_cubemap { DDS_RESOURCE_MISC_TEXTURECUBE } else { 0u32 },
+        array_size: if is_cubemap { total_layers / 6u32 } else { total_layers },
+        alpha_mode,
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DDS_DX10_MIN_FILE_LEN + expected)
+    write_dds_header(mut buf, hdr)
+    write_dds_header10(mut buf, h10)
+    DdsWriter {
+        buf,
+        expected_data_len: expected,
+        written_data_len: 0u64,
+    }
+}
+
+/// Expected total texture payload byte length computed from format, dimensions, mips, and layers.
+@inline(always)
+pub fn DdsWriter.expected_data_len(w: DdsWriter) -> u64 {
+    w.expected_data_len
+}
+
+/// Append raw texture bytes (layer/mip payload) to the DDS body.
+pub fn DdsWriter.push_data(mut w: DdsWriter, bytes: [u8]) fails { TextureError } {
+    let next_len: u64 = checked_add_u64(w.written_data_len, bytes.len())?
+    w.buf.push_bytes(bytes)
+    w.written_data_len = next_len
+}
+
+/// Finalize the DDS file as `std.bytes.Bytes`, verifying exact payload length.
+pub fn DdsWriter.finish_bytes(move w: DdsWriter) -> std.bytes.Bytes fails { TextureError } {
+    if w.written_data_len != w.expected_data_len {
+        fail .DataOutOfBounds {
+            offset: 0u64,
+            length: w.expected_data_len,
+            available: w.written_data_len,
+        }
+    }
+    match move w {
+        DdsWriter { buf, .. } => buf,
+    }
+}
+
+/// Finalize the DDS file as `Vec<u8>`, verifying exact payload length.
+pub fn DdsWriter.finish(move w: DdsWriter) -> Vec<u8> fails { TextureError } {
+    w.finish_bytes()?.into_vec()
+}

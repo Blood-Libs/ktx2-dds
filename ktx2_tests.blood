@@ -1,0 +1,589 @@
+/// Exhaustive unit and round-trip tests for Khronos KTX2 (`ktx2.blood`):
+/// 2D mipmaps, BC1–BC7/ASTC/ETC2 block sizing, cubemaps, texture arrays, 3D volumes,
+/// Khronos DFD v1.3 headers/samples/multi-block, KVD sorting & 4B padding, SGD 8B alignment,
+/// supercompression schemes, level_count=0 semantics, and strict error rejection.
+namespace ktx2_dds
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let v: u8 = ((i * 37u64 + seed.to_u64() * 13u64) & 0xFFu64).to_u8()
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_ktx2_err(buf: [u8]) -> Option<TextureError> {
+    let _ = Ktx2View.parse(buf) catch {
+        TextureError.Truncated { needed, available } => return .Some(.Truncated { needed, available }),
+        TextureError.IntegerOverflow => return .Some(.IntegerOverflow),
+        TextureError.InvalidKtx2Magic => return .Some(.InvalidKtx2Magic),
+        TextureError.ZeroPixelWidth => return .Some(.ZeroPixelWidth),
+        TextureError.InvalidFaceCount { face_count } => return .Some(.InvalidFaceCount { face_count }),
+        TextureError.InvalidDimensions { width, height, depth } => return .Some(.InvalidDimensions { width, height, depth }),
+        TextureError.SectionOutOfBounds { section, offset, length, file_len } => {
+            return .Some(.SectionOutOfBounds { section, offset, length, file_len })
+        },
+        TextureError.InvalidDfdTotalSize { declared, section_len } => {
+            return .Some(.InvalidDfdTotalSize { declared, section_len })
+        },
+        TextureError.InvalidDfdBlockSize { block_size, remaining } => {
+            return .Some(.InvalidDfdBlockSize { block_size, remaining })
+        },
+        TextureError.InvalidDfdSampleLayout { remaining } => return .Some(.InvalidDfdSampleLayout { remaining }),
+        TextureError.InvalidTexelBlockDimension { raw } => return .Some(.InvalidTexelBlockDimension { raw }),
+        TextureError.InvalidSampleBitLength { raw } => return .Some(.InvalidSampleBitLength { raw }),
+        TextureError.InvalidKvdEntry { offset } => return .Some(.InvalidKvdEntry { offset }),
+        TextureError.InvalidKvdKey => return .Some(.InvalidKvdKey),
+        TextureError.LevelOutOfBounds { level, total } => return .Some(.LevelOutOfBounds { level, total }),
+        TextureError.InvalidDdsMagic { found } => return .Some(.InvalidDdsMagic { found }),
+        TextureError.InvalidDdsHeaderSize { found } => return .Some(.InvalidDdsHeaderSize { found }),
+        TextureError.InvalidDdsPixelFormatSize { found } => return .Some(.InvalidDdsPixelFormatSize { found }),
+        TextureError.InvalidDxgiFormat { raw } => return .Some(.InvalidDxgiFormat { raw }),
+        TextureError.InvalidResourceDimension { raw } => return .Some(.InvalidResourceDimension { raw }),
+        TextureError.InvalidAlphaMode { raw } => return .Some(.InvalidAlphaMode { raw }),
+        TextureError.UnsupportedFormat => return .Some(.UnsupportedFormat),
+        TextureError.LayerOutOfBounds { layer, total } => return .Some(.LayerOutOfBounds { layer, total }),
+        TextureError.MipOutOfBounds { mip, total } => return .Some(.MipOutOfBounds { mip, total }),
+        TextureError.DataOutOfBounds { offset, length, available } => {
+            return .Some(.DataOutOfBounds { offset, length, available })
+        },
+        TextureError.InvalidWriterInput => return .Some(.InvalidWriterInput),
+    }
+    .None
+}
+
+test "ktx2_2d_rgba8_mipmap_chain_roundtrip" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(VK_FORMAT_R8G8B8A8_UNORM, 16u32, 16u32)
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    w.add_kvd("KTXwriter", "ktx2_dds-test\0")?
+    w.add_kvd("KTXorientation", "rd\0")?
+
+    let m0: Vec<u8> = make_pattern(16u64 * 16u64 * 4u64, 1u8)
+    let m1: Vec<u8> = make_pattern(8u64 * 8u64 * 4u64, 2u8)
+    let m2: Vec<u8> = make_pattern(4u64 * 4u64 * 4u64, 3u8)
+    let m3: Vec<u8> = make_pattern(2u64 * 2u64 * 4u64, 4u8)
+    let m4: Vec<u8> = make_pattern(1u64 * 1u64 * 4u64, 5u8)
+    w.add_level(m0.view_of(), m0.len())
+    w.add_level(m1.view_of(), m1.len())
+    w.add_level(m2.view_of(), m2.len())
+    w.add_level(m3.view_of(), m3.len())
+    w.add_level(m4.view_of(), m4.len())
+
+    let raw: Vec<u8> = w.finish()?
+    let view: Ktx2View = Ktx2View.parse(raw.view_of())?
+    let hdr: Ktx2Header = view.header()
+    assert hdr.vk_format == VK_FORMAT_R8G8B8A8_UNORM
+    assert hdr.type_size == 1u32
+    assert hdr.pixel_width == 16u32
+    assert hdr.pixel_height == 16u32
+    assert hdr.pixel_depth == 0u32
+    assert hdr.layer_count == 0u32
+    assert hdr.face_count == 1u32
+    assert hdr.level_count == 5u32
+    assert hdr.supercompression_scheme == .None
+    assert !hdr.is_cubemap()
+    assert !hdr.is_array()
+    assert !hdr.is_3d()
+
+    // Canonical KTX2 stores smallest mip first (highest offset belongs to mip 0).
+    let l0: LevelView = view.level(0u32)?
+    let l4: LevelView = view.level(4u32)?
+    assert l4.byte_offset < l0.byte_offset
+    assert slice_eq(l0.data, m0.view_of())
+    assert slice_eq(l4.data, m4.view_of())
+
+    let lit: LevelIter = view.levels()
+    assert lit.remaining() == 5u32
+    let idx: u32 = 0u32
+    loop {
+        let .Some(lv) = lit.next() else { break }
+        assert lv.index == idx
+        let expected_sz: Option<u64> = ktx2_level_byte_size(
+            VK_FORMAT_R8G8B8A8_UNORM, 16u32, 16u32, 0u32, 0u32, 1u32, idx,
+        )
+        assert expected_sz == .Some(lv.byte_length)
+        assert lv.uncompressed_byte_length == lv.byte_length
+        idx += 1u32
+    }
+    assert idx == 5u32
+    assert view.sgd_bytes().len() == 0u64
+}
+
+test "ktx2_compressed_bc7_astc_etc2_level_sizes" {
+    assert ktx2_level_byte_size(VK_FORMAT_BC7_UNORM_BLOCK, 16u32, 16u32, 0u32, 0u32, 1u32, 0u32) == .Some(256u64)
+    assert ktx2_level_byte_size(VK_FORMAT_BC7_UNORM_BLOCK, 16u32, 16u32, 0u32, 0u32, 1u32, 2u32) == .Some(16u64)
+    assert ktx2_level_byte_size(VK_FORMAT_BC7_UNORM_BLOCK, 16u32, 16u32, 0u32, 0u32, 1u32, 4u32) == .Some(16u64)
+    assert ktx2_level_byte_size(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 5u32, 5u32, 0u32, 0u32, 1u32, 0u32) == .Some(32u64)
+    assert ktx2_level_byte_size(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, 8u32, 8u32, 0u32, 0u32, 1u32, 0u32) == .Some(32u64)
+    assert ktx2_level_byte_size(VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, 8u32, 8u32, 0u32, 0u32, 1u32, 0u32) == .Some(64u64)
+    assert ktx2_level_byte_size(VK_FORMAT_ASTC_6X6_UNORM_BLOCK, 13u32, 13u32, 0u32, 0u32, 1u32, 0u32) == .Some(144u64)
+    assert ktx2_level_byte_size(VK_FORMAT_ASTC_12X12_SRGB_BLOCK, 13u32, 13u32, 0u32, 0u32, 1u32, 0u32) == .Some(64u64)
+
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(VK_FORMAT_BC7_SRGB_BLOCK, 8u32, 8u32)
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    let p0: Vec<u8> = make_pattern(64u64, 11u8)
+    let p1: Vec<u8> = make_pattern(16u64, 12u8)
+    w.add_level(p0.view_of(), 64u64)
+    w.add_level(p1.view_of(), 16u64)
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    let .Some(bdfd) = v.basic_dfd()? else { assert false }
+    assert bdfd.header.color_model == DFD_MODEL_BC7
+    assert bdfd.header.transfer_function == DFD_TRANSFER_SRGB
+    assert bdfd.header.texel_block_dims[0u64] == 4u8
+    assert bdfd.header.texel_block_dims[1u64] == 4u8
+    assert bdfd.header.bytes_planes[0u64] == 16u8
+    assert bdfd.header.sample_count == 1u32
+    assert (v.level(0u32)?.byte_offset % 16u64) == 0u64
+    assert (v.level(1u32)?.byte_offset % 16u64) == 0u64
+}
+
+test "ktx2_cubemap_6_faces_mipmapped" {
+    let cm_cfg: Ktx2WriterConfig = Ktx2WriterConfig.cubemap(VK_FORMAT_R8G8B8A8_SRGB, 8u32)
+    let cm_w: Ktx2Writer = Ktx2Writer.new(cm_cfg)?
+    let cm0: Vec<u8> = make_pattern(8u64 * 8u64 * 4u64 * 6u64, 21u8)
+    let cm1: Vec<u8> = make_pattern(4u64 * 4u64 * 4u64 * 6u64, 22u8)
+    let cm2: Vec<u8> = make_pattern(2u64 * 2u64 * 4u64 * 6u64, 23u8)
+    cm_w.add_level(cm0.view_of(), cm0.len())
+    cm_w.add_level(cm1.view_of(), cm1.len())
+    cm_w.add_level(cm2.view_of(), cm2.len())
+    let cm_raw: Vec<u8> = cm_w.finish()?
+
+    let cm_v: Ktx2View = Ktx2View.parse(cm_raw.view_of())?
+    assert cm_v.header().is_cubemap()
+    assert cm_v.header().face_count == 6u32
+    assert cm_v.header().level_count == 3u32
+    assert slice_eq(cm_v.level(0u32)?.data, cm0.view_of())
+    assert slice_eq(cm_v.level(1u32)?.data, cm1.view_of())
+    assert slice_eq(cm_v.level(2u32)?.data, cm2.view_of())
+}
+
+test "ktx2_texture_2d_array_and_3d_volume" {
+    let arr_cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d_array(VK_FORMAT_R16G16B16A16_SFLOAT, 4u32, 4u32, 4u32)
+    let arr_w: Ktx2Writer = Ktx2Writer.new(arr_cfg)?
+    let a0: Vec<u8> = make_pattern(4u64 * 4u64 * 8u64 * 4u64, 31u8)
+    let a1: Vec<u8> = make_pattern(2u64 * 2u64 * 8u64 * 4u64, 32u8)
+    arr_w.add_level(a0.view_of(), a0.len())
+    arr_w.add_level(a1.view_of(), a1.len())
+    let arr_raw: Vec<u8> = arr_w.finish()?
+    let arr_v: Ktx2View = Ktx2View.parse(arr_raw.view_of())?
+    assert arr_v.header().is_array()
+    assert arr_v.header().layer_count == 4u32
+    assert arr_v.header().effective_layer_count() == 4u32
+    assert arr_v.header().type_size == 2u32
+    assert slice_eq(arr_v.level(0u32)?.data, a0.view_of())
+
+    let vol_cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_3d(VK_FORMAT_R8_UNORM, 8u32, 8u32, 4u32)
+    let vol_w: Ktx2Writer = Ktx2Writer.new(vol_cfg)?
+    let v0: Vec<u8> = make_pattern(8u64 * 8u64 * 4u64, 41u8)
+    let v1: Vec<u8> = make_pattern(4u64 * 4u64 * 2u64, 42u8)
+    vol_w.add_level(v0.view_of(), v0.len())
+    vol_w.add_level(v1.view_of(), v1.len())
+    let vol_raw: Vec<u8> = vol_w.finish()?
+    let vol_v: Ktx2View = Ktx2View.parse(vol_raw.view_of())?
+    assert vol_v.header().is_3d()
+    assert vol_v.header().pixel_depth == 4u32
+    assert vol_v.header().effective_depth() == 4u32
+    assert slice_eq(vol_v.level(1u32)?.data, v1.view_of())
+}
+
+test "ktx2_1d_texture_height_zero_valid" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig {
+        vk_format: VK_FORMAT_R32_SFLOAT,
+        type_size: 4u32,
+        pixel_width: 16u32,
+        pixel_height: 0u32,
+        pixel_depth: 0u32,
+        layer_count: 0u32,
+        face_count: 1u32,
+        supercompression_scheme: .None,
+    }
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    let p: Vec<u8> = make_pattern(16u64 * 4u64, 45u8)
+    w.add_level(p.view_of(), p.len())
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    assert v.header().pixel_width == 16u32
+    assert v.header().pixel_height == 0u32
+    assert v.header().effective_height() == 1u32
+    assert ktx2_level_byte_size(VK_FORMAT_R32_SFLOAT, 16u32, 0u32, 0u32, 0u32, 1u32, 0u32) == .Some(64u64)
+}
+
+test "ktx2_dfd_v1_3_custom_samples_and_premultiplied_alpha" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(VK_FORMAT_R16G16B16A16_SFLOAT, 4u32, 4u32)
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    let dfd_hdr: BasicDfdHeader = BasicDfdHeader {
+        color_model: DFD_MODEL_RGBSDA,
+        color_primaries: DFD_PRIMARIES_BT2020,
+        transfer_function: DFD_TRANSFER_PQ_EOTF,
+        flags: DFD_FLAG_ALPHA_PREMULTIPLIED,
+        texel_block_dims: [1u8, 1u8, 1u8, 1u8],
+        bytes_planes: [8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        sample_count: 4u32,
+    }
+    let q: u8 = DFD_QUALIFIER_FLOAT | DFD_QUALIFIER_SIGNED
+    let s0: DfdSample = DfdSample {
+        bit_offset: 0u16, bit_length: 16u8, channel_type: DFD_CHANNEL_RGBSDA_RED,
+        qualifiers: q, sample_positions: [0u8, 0u8, 0u8, 0u8], lower: 0xBF80_0000u32, upper: 0x3F80_0000u32,
+    }
+    let s1: DfdSample = DfdSample {
+        bit_offset: 16u16, bit_length: 16u8, channel_type: DFD_CHANNEL_RGBSDA_GREEN,
+        qualifiers: q, sample_positions: [1u8, 0u8, 0u8, 0u8], lower: 0xBF80_0000u32, upper: 0x3F80_0000u32,
+    }
+    let s2: DfdSample = DfdSample {
+        bit_offset: 32u16, bit_length: 16u8, channel_type: DFD_CHANNEL_RGBSDA_BLUE,
+        qualifiers: q, sample_positions: [0u8, 1u8, 0u8, 0u8], lower: 0xBF80_0000u32, upper: 0x3F80_0000u32,
+    }
+    let s3: DfdSample = DfdSample {
+        bit_offset: 48u16, bit_length: 16u8, channel_type: DFD_CHANNEL_RGBSDA_ALPHA,
+        qualifiers: q | DFD_QUALIFIER_LINEAR, sample_positions: [1u8, 1u8, 0u8, 0u8], lower: 0u32, upper: 0x3F80_0000u32,
+    }
+    w.set_basic_dfd(dfd_hdr, [s0, s1, s2, s3])?
+    let p: Vec<u8> = make_pattern(4u64 * 4u64 * 8u64, 50u8)
+    w.add_level(p.view_of(), p.len())
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    let bit: DfdBlockIter = v.dfd_blocks()
+    let .Some(blk) = bit.next()? else { assert false }
+    assert blk.is_basic()
+    let .Some(bv) = blk.as_basic()? else { assert false }
+    assert bv.header.color_model == DFD_MODEL_RGBSDA
+    assert bv.header.color_primaries == DFD_PRIMARIES_BT2020
+    assert bv.header.transfer_function == DFD_TRANSFER_PQ_EOTF
+    assert bv.header.is_alpha_premultiplied()
+    assert bv.header.sample_count == 4u32
+
+    let sit: DfdSampleIter = bv.samples()
+    assert sit.remaining() == 4u64
+    assert sit.next()? == .Some(s0)
+    assert sit.next()? == .Some(s1)
+    assert sit.next()? == .Some(s2)
+    assert sit.next()? == .Some(s3)
+    assert sit.next()? == .None
+    assert bit.next()? is .None
+}
+
+test "ktx2_default_dfd_generation_across_formats" {
+    let fmts: [u32; 8] = [
+        VK_FORMAT_BC1_RGB_UNORM_BLOCK,
+        VK_FORMAT_BC2_UNORM_BLOCK,
+        VK_FORMAT_BC3_SRGB_BLOCK,
+        VK_FORMAT_BC4_SNORM_BLOCK,
+        VK_FORMAT_BC5_UNORM_BLOCK,
+        VK_FORMAT_BC6H_UFLOAT_BLOCK,
+        VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_R32G32B32A32_SFLOAT,
+    ]
+    let expected_models: [u8; 8] = [
+        DFD_MODEL_BC1A,
+        DFD_MODEL_BC2,
+        DFD_MODEL_BC3,
+        DFD_MODEL_BC4,
+        DFD_MODEL_BC5,
+        DFD_MODEL_BC6H,
+        DFD_MODEL_RGBSDA,
+        DFD_MODEL_RGBSDA,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let w: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(fmts[i], 4u32, 4u32))?
+        w.add_level(make_pattern(64u64, i.to_u8()).view_of(), 64u64)
+        let raw: Vec<u8> = w.finish()?
+        let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+        let .Some(bv) = v.basic_dfd()? else { assert false }
+        assert bv.header.color_model == expected_models[i]
+        assert bv.header.sample_count >= 1u32
+        i += 1u64
+    }
+}
+
+test "ktx2_kvd_lexicographical_sorting_and_all_4b_padding_remainders" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32)
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    w.add_kvd("z_key", "12")?        // 5 + 1 + 2 = 8 (pad 0)
+    w.add_kvd("a_key", "123")?       // 5 + 1 + 3 = 9 (pad 3)
+    w.add_kvd("m_key", "1234")?      // 5 + 1 + 4 = 10 (pad 2)
+    w.add_kvd("KTXwriter", "tok\0")? // 9 + 1 + 4 = 14 (pad 2)
+    w.add_kvd("b_key", "12345")?     // 5 + 1 + 5 = 11 (pad 1)
+    w.add_level(make_pattern(16u64, 60u8).view_of(), 16u64)
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    let kit: KvdIter = v.kvd_entries()
+    let .Some(e0) = kit.next()? else { assert false }
+    assert slice_eq(e0.key, "KTXwriter")
+    assert slice_eq(e0.value, "tok\0")
+    let .Some(e1) = kit.next()? else { assert false }
+    assert slice_eq(e1.key, "a_key")
+    assert slice_eq(e1.value, "123")
+    let .Some(e2) = kit.next()? else { assert false }
+    assert slice_eq(e2.key, "b_key")
+    assert slice_eq(e2.value, "12345")
+    let .Some(e3) = kit.next()? else { assert false }
+    assert slice_eq(e3.key, "m_key")
+    assert slice_eq(e3.value, "1234")
+    let .Some(e4) = kit.next()? else { assert false }
+    assert slice_eq(e4.key, "z_key")
+    assert slice_eq(e4.value, "12")
+    assert kit.next()? is .None
+
+    let .Some(writer_val) = v.find_kvd("KTXwriter") else { assert false }
+    assert slice_eq(writer_val, "tok\0")
+    assert v.find_kvd("missing_key") is .None
+}
+
+test "ktx2_sgd_8b_alignment_and_supercompression_schemes" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(VK_FORMAT_UNDEFINED, 32u32, 32u32)
+    cfg.type_size = 1u32
+    cfg.supercompression_scheme = .BasisLz
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    w.add_kvd("KTXwriter", "basis")?
+    let sgd_payload: Vec<u8> = make_pattern(77u64, 99u8)
+    w.set_sgd(sgd_payload.view_of())
+    let lvl_payload: Vec<u8> = make_pattern(193u64, 88u8)
+    w.add_level(lvl_payload.view_of(), 0u64)
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    assert v.header().supercompression_scheme == .BasisLz
+    assert (v.header().sgd_byte_offset % 8u64) == 0u64
+    assert v.header().sgd_byte_length == 77u64
+    assert slice_eq(v.sgd_bytes(), sgd_payload.view_of())
+    assert v.level(0u32)?.uncompressed_byte_length == 0u64
+    assert slice_eq(v.level(0u32)?.data, lvl_payload.view_of())
+
+    assert SupercompressionScheme.from_raw(0u32) == .None
+    assert SupercompressionScheme.from_raw(1u32) == .BasisLz
+    assert SupercompressionScheme.from_raw(2u32) == .Zstandard
+    assert SupercompressionScheme.from_raw(3u32) == .Zlib
+    assert SupercompressionScheme.from_raw(0x10001u32) == .Vendor { raw: 0x10001u32 }
+    assert SupercompressionScheme.to_raw(.Zstandard) == 2u32
+    assert SupercompressionScheme.to_raw(.Zlib) == 3u32
+    assert SupercompressionScheme.to_raw(.Vendor { raw: 0x10001u32 }) == 0x10001u32
+}
+
+test "ktx2_level_count_zero_has_one_stored_level" {
+    let cfg: Ktx2WriterConfig = Ktx2WriterConfig.texture_2d(VK_FORMAT_R8G8B8A8_UNORM, 4u32, 4u32)
+    let w: Ktx2Writer = Ktx2Writer.new(cfg)?
+    let p: Vec<u8> = make_pattern(64u64, 7u8)
+    w.add_level(p.view_of(), 64u64)
+    let raw: Vec<u8> = w.finish()?
+    raw[40u64] = 0u8
+    raw[41u64] = 0u8
+    raw[42u64] = 0u8
+    raw[43u64] = 0u8
+
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    assert v.header().level_count == 0u32
+    assert v.header().effective_level_count() == 1u32
+    let lit: LevelIter = v.levels()
+    let .Some(l0) = lit.next() else { assert false }
+    assert slice_eq(l0.data, p.view_of())
+    assert lit.next() is .None
+}
+
+test "ktx2_multi_block_dfd_with_vendor_extension_block" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.resize(KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_ENTRY_LEN, 0u8)
+
+    let dfd_off: u32 = out.len().to_u32()
+    let dfd_total: u32 = 4u32 + 40u32 + 16u32
+    out.push_u32_le(dfd_total)
+    out.push_u32_le(0u32)
+    out.push_u16_le(2u16)
+    out.push_u16_le(40u16)
+    out.push_byte(DFD_MODEL_RGBSDA)
+    out.push_byte(DFD_PRIMARIES_BT709)
+    out.push_byte(DFD_TRANSFER_LINEAR)
+    out.push_byte(0u8)
+    out.push_bytes([0u8, 0u8, 0u8, 0u8])
+    out.push_bytes([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    out.push_u16_le(0u16)
+    out.push_byte(7u8)
+    out.push_byte(0u8)
+    out.push_bytes([0u8, 0u8, 0u8, 0u8])
+    out.push_u32_le(0u32)
+    out.push_u32_le(255u32)
+    let w0: u32 = 42u32 | (7u32 << 17u32)
+    out.push_u32_le(w0)
+    out.push_u16_le(1u16)
+    out.push_u16_le(16u16)
+    out.push_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 1u8, 2u8, 3u8, 4u8])
+
+    let lvl_off: u64 = out.len()
+    out.push_bytes([9u8, 8u8, 7u8, 6u8])
+
+    let hdr: Ktx2Header = Ktx2Header {
+        vk_format: VK_FORMAT_R8_UNORM, type_size: 1u32,
+        pixel_width: 2u32, pixel_height: 2u32, pixel_depth: 0u32,
+        layer_count: 0u32, face_count: 1u32, level_count: 1u32,
+        supercompression_scheme: .None,
+        dfd_byte_offset: dfd_off, dfd_byte_length: dfd_total,
+        kvd_byte_offset: 0u32, kvd_byte_length: 0u32,
+        sgd_byte_offset: 0u64, sgd_byte_length: 0u64,
+    }
+    let hs: [u8] = out.slice_mut(0u64, KTX2_HEADER_LEN)
+    hdr.write_into(mut hs)?
+    let ls: [u8] = out.slice_mut(KTX2_HEADER_LEN, KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_ENTRY_LEN)
+    std.bytes.store_u64_le_slice(mut ls, 0u64, lvl_off)
+    std.bytes.store_u64_le_slice(mut ls, 8u64, 4u64)
+    std.bytes.store_u64_le_slice(mut ls, 16u64, 4u64)
+
+    let v: Ktx2View = Ktx2View.parse(out.view_of())?
+    let bit: DfdBlockIter = v.dfd_blocks()
+    let .Some(b0) = bit.next()? else { assert false }
+    assert b0.is_basic()
+    let .Some(b1) = bit.next()? else { assert false }
+    assert !b1.is_basic()
+    assert b1.header.vendor_id == 42u32
+    assert b1.header.descriptor_type == 7u32
+    assert b1.header.version_number == 1u16
+    assert b1.payload.len() == 8u64
+    assert b1.payload[0u64] == 0xDEu8
+    assert bit.next()? is .None
+}
+
+test "ktx2_error_magic_and_truncated_and_invalid_dimensions" {
+    assert parse_ktx2_err([0xABu8, 0x4Bu8]) == .Some(.Truncated { needed: 80u64, available: 2u64 })
+
+    let w: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    w.add_level(make_pattern(16u64, 1u8).view_of(), 16u64)
+    let good: Vec<u8> = w.finish()?
+
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic[5u64] = 0x31u8
+    assert parse_ktx2_err(bad_magic.view_of()) == .Some(.InvalidKtx2Magic)
+
+    let zero_w: Vec<u8> = good.clone()
+    zero_w[20u64] = 0u8
+    assert parse_ktx2_err(zero_w.view_of()) == .Some(.ZeroPixelWidth)
+
+    let bad_f0: Vec<u8> = good.clone()
+    bad_f0[36u64] = 0u8
+    assert parse_ktx2_err(bad_f0.view_of()) == .Some(.InvalidFaceCount { face_count: 0u32 })
+
+    let bad_f3: Vec<u8> = good.clone()
+    bad_f3[36u64] = 3u8
+    assert parse_ktx2_err(bad_f3.view_of()) == .Some(.InvalidFaceCount { face_count: 3u32 })
+
+    let bad_3d: Vec<u8> = good.clone()
+    bad_3d[24u64] = 0u8
+    bad_3d[28u64] = 4u8
+    assert parse_ktx2_err(bad_3d.view_of()) == .Some(.InvalidDimensions { width: 4u32, height: 0u32, depth: 4u32 })
+}
+
+test "ktx2_error_section_bounds_and_u64_overflow" {
+    let w: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    w.add_level(make_pattern(16u64, 2u8).view_of(), 16u64)
+    let good: Vec<u8> = w.finish()?
+
+    let ov_lvl: Vec<u8> = good.clone()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        ov_lvl[80u64 + i] = 0xFFu8
+        i += 1u64
+    }
+    assert parse_ktx2_err(ov_lvl.view_of()) == .Some(.IntegerOverflow)
+
+    let oob_lvl: Vec<u8> = good.clone()
+    oob_lvl[88u64] = 0xFFu8
+    oob_lvl[89u64] = 0xFFu8
+    assert parse_ktx2_err(oob_lvl.view_of()) is .Some(.SectionOutOfBounds { section: 5u8, .. })
+
+    let ov_sgd: Vec<u8> = good.clone()
+    let j: u64 = 0u64
+    while j < 8u64 {
+        ov_sgd[64u64 + j] = 0xFFu8
+        j += 1u64
+    }
+    ov_sgd[72u64] = 1u8
+    assert parse_ktx2_err(ov_sgd.view_of()) == .Some(.IntegerOverflow)
+
+    let big_lc: Vec<u8> = good.clone()
+    big_lc[40u64] = 100u8
+    assert parse_ktx2_err(big_lc.view_of()) is .Some(.SectionOutOfBounds { section: 1u8, .. })
+}
+
+test "ktx2_error_dfd_invalid_total_size_dim_255_and_bitlen_255" {
+    let w: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    w.add_level(make_pattern(16u64, 3u8).view_of(), 16u64)
+    let good: Vec<u8> = w.finish()?
+    let dfd_off: u64 = std.bytes.load_u32_le(good.view_of(), 48u64).to_u64()
+
+    let bad_tot: Vec<u8> = good.clone()
+    bad_tot[dfd_off] = 4u8
+    assert parse_ktx2_err(bad_tot.view_of()) is .Some(.InvalidDfdTotalSize { .. })
+
+    let bad_dim: Vec<u8> = good.clone()
+    bad_dim[dfd_off + 16u64] = 255u8
+    assert parse_ktx2_err(bad_dim.view_of()) == .Some(.InvalidTexelBlockDimension { raw: 255u8 })
+
+    let bad_bl: Vec<u8> = good.clone()
+    bad_bl[dfd_off + 30u64] = 255u8
+    assert parse_ktx2_err(bad_bl.view_of()) == .Some(.InvalidSampleBitLength { raw: 255u8 })
+}
+
+test "ktx2_error_kvd_missing_nul_and_nonzero_padding_and_bad_writer_key" {
+    let w: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    w.add_kvd("abc", "1")?
+    w.add_level(make_pattern(16u64, 4u8).view_of(), 16u64)
+    let good: Vec<u8> = w.finish()?
+    let kvd_off: u64 = std.bytes.load_u32_le(good.view_of(), 56u64).to_u64()
+
+    let no_nul: Vec<u8> = good.clone()
+    no_nul[kvd_off + 7u64] = 88u8
+    assert parse_ktx2_err(no_nul.view_of()) is .Some(.InvalidKvdEntry { .. })
+
+    let bad_pad: Vec<u8> = good.clone()
+    bad_pad[kvd_off + 9u64] = 0xAAu8
+    assert parse_ktx2_err(bad_pad.view_of()) is .Some(.InvalidKvdEntry { .. })
+
+    let w2: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    let rej_empty: bool = {
+        w2.add_kvd([], "v")?
+        false
+    } catch {
+        TextureError.InvalidKvdKey => true,
+        _ => ?,
+    }
+    assert rej_empty
+    let rej_nul: bool = {
+        w2.add_kvd("a\0b", "v")?
+        false
+    } catch {
+        TextureError.InvalidKvdKey => true,
+        _ => ?,
+    }
+    assert rej_nul
+}
+
+test "ktx2_error_level_oob_and_empty_writer" {
+    let w_empty: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    let empty_err: bool = {
+        let _ = w_empty.finish()?
+        false
+    } catch {
+        TextureError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert empty_err
+
+    let w: Ktx2Writer = Ktx2Writer.new(Ktx2WriterConfig.texture_2d(VK_FORMAT_R8_UNORM, 4u32, 4u32))?
+    w.add_level(make_pattern(16u64, 5u8).view_of(), 16u64)
+    let raw: Vec<u8> = w.finish()?
+    let v: Ktx2View = Ktx2View.parse(raw.view_of())?
+    let oob: bool = {
+        let _ = v.level(1u32)?
+        false
+    } catch {
+        TextureError.LevelOutOfBounds { level: 1u32, total: 1u32 } => true,
+        _ => ?,
+    }
+    assert oob
+}

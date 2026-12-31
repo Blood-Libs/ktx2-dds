@@ -1,0 +1,229 @@
+/// Zero-allocation error taxonomy (`TextureError`) and checked arithmetic / slice helpers
+/// shared across Khronos KTX2 (`ktx2.blood`) and Microsoft DDS / DX10 (`dds.blood`).
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation readers and
+/// `@budget(max_heap_allocs: 0)` callers stay heap-free on both success and error paths.
+namespace ktx2_dds
+
+/// KTX2 section identifier reported inside `TextureError.SectionOutOfBounds`.
+pub const SECTION_LEVEL_INDEX: u8 = 1u8
+pub const SECTION_DFD: u8 = 2u8
+pub const SECTION_KVD: u8 = 3u8
+pub const SECTION_SGD: u8 = 4u8
+pub const SECTION_LEVEL_DATA: u8 = 5u8
+
+/// All recoverable parsing, validation, and writing errors for KTX2 and DDS containers.
+@derive(Copy, Eq, Show)
+pub enum TextureError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+
+    // -- KTX2 errors --
+
+    /// KTX2 12-byte magic signature (`\xABKTX 20\xBB\r\n\x1A\n`) did not match.
+    InvalidKtx2Magic
+    /// KTX2 header declared `pixel_width == 0`.
+    ZeroPixelWidth
+    /// KTX2 header declared an invalid `face_count` (must be `1` or `6`, and `pixel_depth == 0` when `6`).
+    InvalidFaceCount { pub face_count: u32 }
+    /// KTX2 header declared invalid texture dimensions (e.g. `pixel_depth > 0` with `pixel_height == 0`).
+    InvalidDimensions { pub width: u32, pub height: u32, pub depth: u32 }
+    /// KTX2 Level Index, DFD, KVD, SGD, or mip level byte range exceeded the file buffer.
+    SectionOutOfBounds { pub section: u8, pub offset: u64, pub length: u64, pub file_len: u64 }
+    /// KTX2 DFD `dfdTotalSize` prefix did not match `dfd_byte_length` or was smaller than 4 bytes.
+    InvalidDfdTotalSize { pub declared: u32, pub section_len: u32 }
+    /// KTX2 DFD block declared `descriptor_block_size < 8` or exceeded remaining DFD bytes.
+    InvalidDfdBlockSize { pub block_size: u16, pub remaining: u64 }
+    /// KTX2 Basic DFD block payload was shorter than 16 bytes or sample trailing bytes were not a multiple of 16.
+    InvalidDfdSampleLayout { pub remaining: u64 }
+    /// KTX2 Basic DFD `texel_block_dimension` raw byte was `255` (overflows `u8` when adding 1).
+    InvalidTexelBlockDimension { pub raw: u8 }
+    /// KTX2 Basic DFD sample `bit_length` raw byte was `255` (overflows `u8` when adding 1).
+    InvalidSampleBitLength { pub raw: u8 }
+    /// KTX2 Key/Value Data entry was truncated, missed its NUL key terminator, or had invalid padding.
+    InvalidKvdEntry { pub offset: u64 }
+    /// KTX2 writer received an empty KVD key or a key containing an embedded NUL byte.
+    InvalidKvdKey
+    /// Requested KTX2 mip level index was out of bounds.
+    LevelOutOfBounds { pub level: u32, pub total: u32 }
+
+    // -- DDS / DX10 errors --
+
+    /// DDS 4-byte magic signature did not equal `"DDS "` (`0x20534444` little-endian).
+    InvalidDdsMagic { pub found: u32 }
+    /// DDS `DDS_HEADER.dwSize` was not `124`.
+    InvalidDdsHeaderSize { pub found: u32 }
+    /// DDS `DDS_PIXELFORMAT.dwSize` was not `32`.
+    InvalidDdsPixelFormatSize { pub found: u32 }
+    /// DDS DX10 `dxgiFormat` did not correspond to any known `DxgiFormat`.
+    InvalidDxgiFormat { pub raw: u32 }
+    /// DDS DX10 `resourceDimension` was outside `0..=4`.
+    InvalidResourceDimension { pub raw: u32 }
+    /// DDS DX10 `miscFlags2` alpha mode was outside `0..=4`.
+    InvalidAlphaMode { pub raw: u32 }
+    /// DDS pixel format could not be resolved to a known `DxgiFormat` or `D3DFormat`, or lacks a single stride.
+    UnsupportedFormat
+    /// Requested DDS array layer index exceeded `num_array_layers`.
+    LayerOutOfBounds { pub layer: u32, pub total: u32 }
+    /// Requested DDS mipmap level index exceeded `mip_map_count`.
+    MipOutOfBounds { pub mip: u32, pub total: u32 }
+    /// Computed DDS layer or mip byte span extended beyond the texture payload buffer.
+    DataOutOfBounds { pub offset: u64, pub length: u64, pub available: u64 }
+    /// Writer received invalid configuration or payload length mismatch.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic & Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { TextureError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { TextureError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+@inline(always)
+pub fn checked_add_opt(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+@inline(always)
+pub fn checked_mul_opt(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Ceiling division `ceil(n / d)` for positive `d`, overflow-safe for all `u32`.
+@inline(always)
+pub fn div_ceil_u32(n: u32, d: u32) -> u32 {
+    if n == 0u32 {
+        return 0u32
+    }
+    ((n - 1u32) / d) + 1u32
+}
+
+/// Ceiling division `ceil(n / d)` for positive `d`, overflow-safe for all `u64`.
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+/// Round `val` up to the next multiple of power-of-two or positive `align`.
+@inline(always)
+pub fn align_up_u64(val: u64, align: u64) -> u64 fails { TextureError } {
+    if align <= 1u64 {
+        return val
+    }
+    let rem: u64 = val % align
+    if rem == 0u64 {
+        return val
+    }
+    checked_add_u64(val, align - rem)?
+}
+
+/// Compute `gcd(a, b)` for `u64`.
+@inline(always)
+pub fn gcd_u64(a0: u64, b0: u64) -> u64 {
+    let a: u64 = a0
+    let b: u64 = b0
+    while b != 0u64 {
+        let t: u64 = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+/// Compute `lcm(a, b)` for non-zero `u64`.
+@inline(always)
+pub fn lcm_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    (a / gcd_u64(a, b)) * b
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Lexicographical byte-order comparison (`-1` if `a < b`, `0` if `a == b`, `1` if `a > b`).
+@inline(always)
+pub fn slice_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// True if `s` contains byte `target`.
+@inline(always)
+pub fn slice_contains_byte(s: [u8], target: u8) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if s[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

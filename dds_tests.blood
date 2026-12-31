@@ -1,0 +1,468 @@
+/// Exhaustive unit and round-trip tests for Microsoft DDS / DX10 (`dds.blood`):
+/// legacy DXT1/DXT3/DXT5, ATI1/ATI2/BC4/BC5, RGBA8/BGRA8/RGB565/L8/L16/A8L8 bitmasks,
+/// D3D float/packed FourCCs, DX10 BC7/RGBA16F/RGBA32F/ASTC/Texture2DArray/Cubemap/Volume,
+/// exact 4x4 block-compressed mip sizes down to 1x1, zero-alloc `layer_data` & `mip_data`,
+/// and strict error rejection.
+namespace ktx2_dds
+
+priv fn dds_make_bytes(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let v: u8 = ((i * 53u64 + seed.to_u64() * 19u64 + 7u64) & 0xFFu64).to_u8()
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn patch_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xFFu32).to_u8()
+    buf[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn parse_dds_err(buf: [u8]) -> Option<TextureError> {
+    let _ = DdsView.parse(buf) catch {
+        TextureError.Truncated { needed, available } => return .Some(.Truncated { needed, available }),
+        TextureError.IntegerOverflow => return .Some(.IntegerOverflow),
+        TextureError.InvalidDdsMagic { found } => return .Some(.InvalidDdsMagic { found }),
+        TextureError.InvalidDdsHeaderSize { found } => return .Some(.InvalidDdsHeaderSize { found }),
+        TextureError.InvalidDdsPixelFormatSize { found } => return .Some(.InvalidDdsPixelFormatSize { found }),
+        TextureError.InvalidDxgiFormat { raw } => return .Some(.InvalidDxgiFormat { raw }),
+        TextureError.InvalidResourceDimension { raw } => return .Some(.InvalidResourceDimension { raw }),
+        TextureError.InvalidAlphaMode { raw } => return .Some(.InvalidAlphaMode { raw }),
+        TextureError.UnsupportedFormat => return .Some(.UnsupportedFormat),
+        TextureError.LayerOutOfBounds { layer, total } => return .Some(.LayerOutOfBounds { layer, total }),
+        TextureError.MipOutOfBounds { mip, total } => return .Some(.MipOutOfBounds { mip, total }),
+        TextureError.DataOutOfBounds { offset, length, available } => {
+            return .Some(.DataOutOfBounds { offset, length, available })
+        },
+        TextureError.InvalidWriterInput => return .Some(.InvalidWriterInput),
+        TextureError.InvalidKtx2Magic => return .Some(.InvalidKtx2Magic),
+        TextureError.ZeroPixelWidth => return .Some(.ZeroPixelWidth),
+        TextureError.InvalidFaceCount { face_count } => return .Some(.InvalidFaceCount { face_count }),
+        TextureError.InvalidDimensions { width, height, depth } => return .Some(.InvalidDimensions { width, height, depth }),
+        TextureError.SectionOutOfBounds { section, offset, length, file_len } => {
+            return .Some(.SectionOutOfBounds { section, offset, length, file_len })
+        },
+        TextureError.InvalidDfdTotalSize { declared, section_len } => {
+            return .Some(.InvalidDfdTotalSize { declared, section_len })
+        },
+        TextureError.InvalidDfdBlockSize { block_size, remaining } => {
+            return .Some(.InvalidDfdBlockSize { block_size, remaining })
+        },
+        TextureError.InvalidDfdSampleLayout { remaining } => return .Some(.InvalidDfdSampleLayout { remaining }),
+        TextureError.InvalidTexelBlockDimension { raw } => return .Some(.InvalidTexelBlockDimension { raw }),
+        TextureError.InvalidSampleBitLength { raw } => return .Some(.InvalidSampleBitLength { raw }),
+        TextureError.InvalidKvdEntry { offset } => return .Some(.InvalidKvdEntry { offset }),
+        TextureError.InvalidKvdKey => return .Some(.InvalidKvdKey),
+        TextureError.LevelOutOfBounds { level, total } => return .Some(.LevelOutOfBounds { level, total }),
+    }
+    .None
+}
+
+test "dds_legacy_dxt1_full_mipmap_chain_down_to_1x1" {
+    assert D3DFormat.DXT1.mip_byte_size(16u32, 16u32, 1u32) == .Some(128u64)
+    assert D3DFormat.DXT1.mip_byte_size(8u32, 8u32, 1u32) == .Some(32u64)
+    assert D3DFormat.DXT1.mip_byte_size(4u32, 4u32, 1u32) == .Some(8u64)
+    assert D3DFormat.DXT1.mip_byte_size(2u32, 2u32, 1u32) == .Some(8u64)
+    assert D3DFormat.DXT1.mip_byte_size(1u32, 1u32, 1u32) == .Some(8u64)
+
+    let w: DdsWriter = DdsWriter.new_d3d(16u32, 16u32, .None, .DXT1, .Some(5u32), 0u32)?
+    assert w.expected_data_len() == 184u64
+    let m0: Vec<u8> = dds_make_bytes(128u64, 1u8)
+    let m1: Vec<u8> = dds_make_bytes(32u64, 2u8)
+    let m2: Vec<u8> = dds_make_bytes(8u64, 3u8)
+    let m3: Vec<u8> = dds_make_bytes(8u64, 4u8)
+    let m4: Vec<u8> = dds_make_bytes(8u64, 5u8)
+    w.push_data(m0.view_of())?
+    w.push_data(m1.view_of())?
+    w.push_data(m2.view_of())?
+    w.push_data(m3.view_of())?
+    w.push_data(m4.view_of())?
+    let raw: Vec<u8> = w.finish()?
+    assert raw.len() == DDS_MIN_FILE_LEN + 184u64
+
+    let v: DdsView = DdsView.parse(raw.view_of())?
+    assert v.header10 is .None
+    assert v.width() == 16u32
+    assert v.height() == 16u32
+    assert v.depth() == 1u32
+    assert v.mip_map_count() == 5u32
+    assert v.num_array_layers() == 1u32
+    assert v.d3d_format() == .Some(.DXT1)
+    assert v.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC1_UNORM_SRGB })
+    assert v.array_stride()? == 184u64
+    assert v.layer_data(0u32)?.len() == 184u64
+    assert slice_eq(v.mip_data(0u32, 0u32)?, m0.view_of())
+    assert slice_eq(v.mip_data(0u32, 1u32)?, m1.view_of())
+    assert slice_eq(v.mip_data(0u32, 2u32)?, m2.view_of())
+    assert slice_eq(v.mip_data(0u32, 3u32)?, m3.view_of())
+    assert slice_eq(v.mip_data(0u32, 4u32)?, m4.view_of())
+    assert v.mip_dimensions(0u32) == (16u32, 16u32, 1u32)
+    assert v.mip_dimensions(3u32) == (2u32, 2u32, 1u32)
+    assert v.mip_dimensions(4u32) == (1u32, 1u32, 1u32)
+}
+
+test "dds_legacy_dxt3_non_power_of_two_and_dxt5_roundtrip" {
+    // 12x12 DXT3: 3x3*16=144, 6x6->2x2*16=64, 3x3->1x1*16=16 => 224B
+    let w3: DdsWriter = DdsWriter.new_d3d(12u32, 12u32, .None, .DXT3, .Some(3u32), 0u32)?
+    assert w3.expected_data_len() == 224u64
+    let body3: Vec<u8> = dds_make_bytes(224u64, 10u8)
+    w3.push_data(body3.view_of())?
+    let raw3: Vec<u8> = w3.finish()?
+    let v3: DdsView = DdsView.parse(raw3.view_of())?
+    assert v3.d3d_format() == .Some(.DXT3)
+    assert v3.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC2_UNORM_SRGB })
+    assert v3.mip_data(0u32, 0u32)?.len() == 144u64
+    assert v3.mip_data(0u32, 1u32)?.len() == 64u64
+    assert v3.mip_data(0u32, 2u32)?.len() == 16u64
+
+    let w5: DdsWriter = DdsWriter.new_d3d(8u32, 8u32, .None, .DXT5, .Some(4u32), 0u32)?
+    assert w5.expected_data_len() == 112u64
+    let body5: Vec<u8> = dds_make_bytes(112u64, 11u8)
+    w5.push_data(body5.view_of())?
+    let raw5: Vec<u8> = w5.finish()?
+    let v5: DdsView = DdsView.parse(raw5.view_of())?
+    assert v5.d3d_format() == .Some(.DXT5)
+    assert v5.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC3_UNORM_SRGB })
+    assert slice_eq(v5.layer_data(0u32)?, body5.view_of())
+}
+
+test "dds_legacy_rgba8_and_bgra8_bitmask_mipmaps" {
+    let w_rgba: DdsWriter = DdsWriter.new_d3d(8u32, 8u32, .None, .A8B8G8R8, .Some(3u32), 0u32)?
+    assert w_rgba.expected_data_len() == 336u64
+    let rgba_data: Vec<u8> = dds_make_bytes(336u64, 20u8)
+    w_rgba.push_data(rgba_data.view_of())?
+    let raw_rgba: Vec<u8> = w_rgba.finish()?
+    let v_rgba: DdsView = DdsView.parse(raw_rgba.view_of())?
+    assert v_rgba.d3d_format() == .Some(.A8B8G8R8)
+    assert v_rgba.dxgi_format() is .None
+    assert v_rgba.header.pixel_format.rgb_bit_count == 32u32
+    assert v_rgba.header.pixel_format.r_bit_mask == 0x0000_00FFu32
+    assert v_rgba.header.pixel_format.a_bit_mask == 0xFF00_0000u32
+    assert slice_eq(v_rgba.mip_data(0u32, 2u32)?, rgba_data.view_of()[320u64..336u64])
+
+    let w_bgra: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .None, .A8R8G8B8, .None, 0u32)?
+    let bgra_data: Vec<u8> = dds_make_bytes(64u64, 21u8)
+    w_bgra.push_data(bgra_data.view_of())?
+    let raw_bgra: Vec<u8> = w_bgra.finish()?
+    let v_bgra: DdsView = DdsView.parse(raw_bgra.view_of())?
+    assert v_bgra.d3d_format() == .Some(.A8R8G8B8)
+    assert slice_eq(v_bgra.layer_data(0u32)?, bgra_data.view_of())
+}
+
+test "dds_legacy_rgb16_rgb24_alpha_and_luminance_bitmasks" {
+    let fmts: [D3DFormat; 8] = [
+        .R5G6B5, .A1R5G5B5, .A4R4G4B4, .R8G8B8, .A8, .L8, .L16, .A8L8,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let f: D3DFormat = fmts[i]
+        let wf: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .None, f, .None, 0u32)?
+        let payload: Vec<u8> = dds_make_bytes(wf.expected_data_len(), (30u64 + i).to_u8())
+        wf.push_data(payload.view_of())?
+        let rf: Vec<u8> = wf.finish()?
+        let vf: DdsView = DdsView.parse(rf.view_of())?
+        assert vf.d3d_format() == .Some(f)
+        assert slice_eq(vf.layer_data(0u32)?, payload.view_of())
+        i += 1u64
+    }
+}
+
+test "dds_legacy_ati1_ati2_bc4_bc5_fourcc_resolution" {
+    let w: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .None, .DXT1, .None, 0u32)?
+    w.push_data(dds_make_bytes(8u64, 40u8).view_of())?
+    let base8: Vec<u8> = w.finish()?
+
+    let ati1: Vec<u8> = base8.clone()
+    patch_u32_le(mut ati1, 84u64, FOURCC_ATI1)
+    let v_ati1: DdsView = DdsView.parse(ati1.view_of())?
+    assert v_ati1.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC4_UNORM })
+    assert v_ati1.layer_data(0u32)?.len() == 8u64
+
+    let bc4s: Vec<u8> = base8.clone()
+    patch_u32_le(mut bc4s, 84u64, FOURCC_BC4S)
+    let v_bc4s: DdsView = DdsView.parse(bc4s.view_of())?
+    assert v_bc4s.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC4_SNORM })
+    assert v_bc4s.layer_data(0u32)?.len() == 8u64
+
+    let w16: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .None, .DXT5, .None, 0u32)?
+    w16.push_data(dds_make_bytes(16u64, 41u8).view_of())?
+    let base16: Vec<u8> = w16.finish()?
+
+    let ati2: Vec<u8> = base16.clone()
+    patch_u32_le(mut ati2, 84u64, FOURCC_ATI2)
+    let v_ati2: DdsView = DdsView.parse(ati2.view_of())?
+    assert v_ati2.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC5_UNORM })
+    assert v_ati2.layer_data(0u32)?.len() == 16u64
+
+    let bc5s: Vec<u8> = base16.clone()
+    patch_u32_le(mut bc5s, 84u64, FOURCC_BC5S)
+    let v_bc5s: DdsView = DdsView.parse(bc5s.view_of())?
+    assert v_bc5s.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_BC5_SNORM })
+    assert v_bc5s.layer_data(0u32)?.len() == 16u64
+}
+
+test "dds_legacy_d3d_float_and_packed_fourcc_formats" {
+    let fmts: [D3DFormat; 6] = [
+        .R16F, .A16B16G16R16F, .R32F, .A32B32G32R32F, .R8G8_B8G8, .YUY2,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let f: D3DFormat = fmts[i]
+        let wf: DdsWriter = DdsWriter.new_d3d(5u32, 4u32, .None, f, .None, 0u32)?
+        let payload: Vec<u8> = dds_make_bytes(wf.expected_data_len(), (45u64 + i).to_u8())
+        wf.push_data(payload.view_of())?
+        let raw: Vec<u8> = wf.finish()?
+        let vf: DdsView = DdsView.parse(raw.view_of())?
+        assert vf.d3d_format() == .Some(f)
+        assert slice_eq(vf.layer_data(0u32)?, payload.view_of())
+        i += 1u64
+    }
+    // Check R8G8_B8G8 odd width pitch: ((5 + 1) >> 1) * 4 = 12 bytes/row
+    assert D3DFormat.R8G8_B8G8.pitch(5u32) == .Some(12u64)
+}
+
+test "dds_dx10_bc7_unorm_and_srgb_roundtrip" {
+    let w_bc7: DdsWriter = DdsWriter.new_dxgi(
+        16u32, 16u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM },
+        .Some(5u32), .None, false, .Texture2D, .Straight, 0u32,
+    )?
+    assert w_bc7.expected_data_len() == 368u64
+    let bc7_body: Vec<u8> = dds_make_bytes(368u64, 50u8)
+    w_bc7.push_data(bc7_body.view_of())?
+    let raw_bc7: Vec<u8> = w_bc7.finish()?
+    assert raw_bc7.len() == DDS_DX10_MIN_FILE_LEN + 368u64
+
+    let v_bc7: DdsView = DdsView.parse(raw_bc7.view_of())?
+    let .Some(h10) = v_bc7.header10 else { assert false }
+    assert h10.dxgi_format == DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM }
+    assert h10.resource_dimension == .Texture2D
+    assert h10.alpha_mode == .Straight
+    assert h10.array_size == 1u32
+    assert v_bc7.d3d_format() is .None
+    assert slice_eq(v_bc7.layer_data(0u32)?, bc7_body.view_of())
+    assert slice_eq(v_bc7.mip_data(0u32, 4u32)?, bc7_body.view_of()[352u64..368u64])
+}
+
+test "dds_dx10_rgba16f_and_rgba32f_roundtrip" {
+    let w_f16: DdsWriter = DdsWriter.new_dxgi(
+        8u32, 8u32, .None, DxgiFormat { raw: DXGI_FORMAT_R16G16B16A16_FLOAT },
+        .Some(3u32), .None, false, .Texture2D, .PreMultiplied, 0u32,
+    )?
+    assert w_f16.expected_data_len() == 672u64
+    let f16_body: Vec<u8> = dds_make_bytes(672u64, 51u8)
+    w_f16.push_data(f16_body.view_of())?
+    let raw_f16: Vec<u8> = w_f16.finish()?
+    let v_f16: DdsView = DdsView.parse(raw_f16.view_of())?
+    assert v_f16.dxgi_format() == .Some(DxgiFormat { raw: DXGI_FORMAT_R16G16B16A16_FLOAT })
+    assert slice_eq(v_f16.mip_data(0u32, 1u32)?, f16_body.view_of()[512u64..640u64])
+
+    let w_f32: DdsWriter = DdsWriter.new_dxgi(
+        4u32, 4u32, .None, DxgiFormat { raw: DXGI_FORMAT_R32G32B32A32_FLOAT },
+        .Some(2u32), .None, false, .Texture2D, .Custom, 0u32,
+    )?
+    // 4x4*16 = 256 + 2x2*16 = 64 => 320B
+    assert w_f32.expected_data_len() == 320u64
+    let f32_body: Vec<u8> = dds_make_bytes(320u64, 52u8)
+    w_f32.push_data(f32_body.view_of())?
+    let raw_f32: Vec<u8> = w_f32.finish()?
+    let v_f32: DdsView = DdsView.parse(raw_f32.view_of())?
+    assert slice_eq(v_f32.mip_data(0u32, 1u32)?, f32_body.view_of()[256u64..320u64])
+}
+
+test "dds_dx10_texture2d_array_4_layers_x_3_mips" {
+    let w_arr: DdsWriter = DdsWriter.new_dxgi(
+        8u32, 8u32, .None, DxgiFormat { raw: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB },
+        .Some(3u32), .Some(4u32), false, .Texture2D, .Opaque, 0u32,
+    )?
+    assert w_arr.expected_data_len() == 1344u64
+    let arr_body: Vec<u8> = dds_make_bytes(1344u64, 60u8)
+    w_arr.push_data(arr_body.view_of())?
+    let raw_arr: Vec<u8> = w_arr.finish()?
+    let v_arr: DdsView = DdsView.parse(raw_arr.view_of())?
+    assert v_arr.num_array_layers() == 4u32
+    assert !v_arr.is_cubemap()
+    assert v_arr.array_stride()? == 336u64
+    assert slice_eq(v_arr.layer_data(2u32)?, arr_body.view_of()[672u64..1008u64])
+    assert slice_eq(v_arr.mip_data(3u32, 1u32)?, arr_body.view_of()[1008u64 + 256u64..1008u64 + 320u64])
+}
+
+test "dds_dx10_cubemap_and_cubemap_array_12_faces" {
+    let w_cm: DdsWriter = DdsWriter.new_dxgi(
+        8u32, 8u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC1_UNORM },
+        .Some(2u32), .Some(12u32), true, .Texture2D, .Unknown, 0u32,
+    )?
+    assert w_cm.expected_data_len() == 480u64
+    let cm_body: Vec<u8> = dds_make_bytes(480u64, 61u8)
+    w_cm.push_data(cm_body.view_of())?
+    let raw_cm: Vec<u8> = w_cm.finish()?
+    let v_cm: DdsView = DdsView.parse(raw_cm.view_of())?
+    assert v_cm.is_cubemap()
+    assert v_cm.num_array_layers() == 12u32
+    let .Some(cm_h10) = v_cm.header10 else { assert false }
+    assert cm_h10.array_size == 2u32
+    assert slice_eq(v_cm.mip_data(11u32, 1u32)?, cm_body.view_of()[472u64..480u64])
+}
+
+test "dds_dx10_and_legacy_3d_volume_textures" {
+    let w_vol: DdsWriter = DdsWriter.new_dxgi(
+        4u32, 4u32, .Some(4u32), DxgiFormat { raw: DXGI_FORMAT_R8_UNORM },
+        .Some(3u32), .None, false, .Texture3D, .Unknown, DDSCAPS2_VOLUME,
+    )?
+    assert w_vol.expected_data_len() == 73u64
+    let vol_body: Vec<u8> = dds_make_bytes(73u64, 62u8)
+    w_vol.push_data(vol_body.view_of())?
+    let raw_vol: Vec<u8> = w_vol.finish()?
+    let v_vol: DdsView = DdsView.parse(raw_vol.view_of())?
+    assert v_vol.depth() == 4u32
+    assert v_vol.mip_dimensions(1u32) == (2u32, 2u32, 2u32)
+    assert v_vol.mip_dimensions(2u32) == (1u32, 1u32, 1u32)
+    assert slice_eq(v_vol.mip_data(0u32, 2u32)?, vol_body.view_of()[72u64..73u64])
+
+    // Legacy 3D volume (4x4x2 L8, 2 mips: 32 + 4 = 36B)
+    let w_lvol: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .Some(2u32), .L8, .Some(2u32), DDSCAPS2_VOLUME)?
+    assert w_lvol.expected_data_len() == 36u64
+    let lv_body: Vec<u8> = dds_make_bytes(36u64, 63u8)
+    w_lvol.push_data(lv_body.view_of())?
+    let lv_raw: Vec<u8> = w_lvol.finish()?
+    let lv_view: DdsView = DdsView.parse(lv_raw.view_of())?
+    assert lv_view.depth() == 2u32
+    assert slice_eq(lv_view.mip_data(0u32, 1u32)?, lv_body.view_of()[32u64..36u64])
+}
+
+test "dds_astc_block_math_and_gap_codes" {
+    let astc_4x4: DxgiFormat = DxgiFormat { raw: DXGI_FORMAT_ASTC_4X4_UNORM }
+    let astc_6x6: DxgiFormat = DxgiFormat { raw: DXGI_FORMAT_ASTC_6X6_UNORM }
+    let astc_8x8: DxgiFormat = DxgiFormat { raw: DXGI_FORMAT_ASTC_8X8_UNORM }
+    let astc_12x12: DxgiFormat = DxgiFormat { raw: DXGI_FORMAT_ASTC_12X12_UNORM }
+
+    assert astc_4x4.mip_byte_size(16u32, 16u32, 1u32) == .Some(256u64)
+    assert astc_6x6.mip_byte_size(13u32, 13u32, 1u32) == .Some(144u64)
+    assert astc_8x8.mip_byte_size(16u32, 8u32, 1u32) == .Some(32u64)
+    assert astc_12x12.mip_byte_size(13u32, 13u32, 1u32) == .Some(64u64)
+    assert astc_12x12.mip_byte_size(1u32, 1u32, 1u32) == .Some(16u64)
+
+    assert DxgiFormat.from_raw(136u32) is .None
+    assert DxgiFormat.from_raw(140u32) is .None
+    assert DxgiFormat.from_raw(188u32) is .None
+}
+
+test "dds_legacy_cubemap_6_faces" {
+    let caps2: u32 = DDSCAPS2_CUBEMAP | DDSCAPS2_CUBEMAP_ALLFACES
+    let w: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .None, .DXT1, .Some(2u32), caps2)?
+    assert w.expected_data_len() == 96u64
+    let body: Vec<u8> = dds_make_bytes(96u64, 70u8)
+    w.push_data(body.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    let v: DdsView = DdsView.parse(raw.view_of())?
+    assert v.is_cubemap()
+    assert v.num_array_layers() == 6u32
+    assert slice_eq(v.layer_data(5u32)?, body.view_of()[80u64..96u64])
+    assert slice_eq(v.mip_data(5u32, 1u32)?, body.view_of()[88u64..96u64])
+}
+
+test "dds_error_magic_truncated_and_struct_sizes" {
+    assert parse_dds_err([0x44u8, 0x44u8, 0x53u8, 0x20u8]) == .Some(.Truncated { needed: 128u64, available: 4u64 })
+
+    let w: DdsWriter = DdsWriter.new_dxgi(
+        8u32, 8u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM },
+        .Some(2u32), .None, false, .Texture2D, .Straight, 0u32,
+    )?
+    w.push_data(dds_make_bytes(80u64, 80u8).view_of())?
+    let good: Vec<u8> = w.finish()?
+
+    let bad_m: Vec<u8> = good.clone()
+    bad_m[0u64] = 0x58u8
+    assert parse_dds_err(bad_m.view_of()) is .Some(.InvalidDdsMagic { .. })
+
+    let bad_hs: Vec<u8> = good.clone()
+    bad_hs[4u64] = 120u8
+    assert parse_dds_err(bad_hs.view_of()) == .Some(.InvalidDdsHeaderSize { found: 120u32 })
+
+    let bad_pf: Vec<u8> = good.clone()
+    bad_pf[76u64] = 28u8
+    assert parse_dds_err(bad_pf.view_of()) == .Some(.InvalidDdsPixelFormatSize { found: 28u32 })
+}
+
+test "dds_error_dx10_validation_and_cubemap_overflow" {
+    let w: DdsWriter = DdsWriter.new_dxgi(
+        8u32, 8u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM },
+        .Some(2u32), .None, false, .Texture2D, .Straight, 0u32,
+    )?
+    w.push_data(dds_make_bytes(80u64, 81u8).view_of())?
+    let good: Vec<u8> = w.finish()?
+
+    assert parse_dds_err(good.view_of()[0u64..140u64]) == .Some(.Truncated { needed: 148u64, available: 140u64 })
+
+    let bad_dxgi: Vec<u8> = good.clone()
+    patch_u32_le(mut bad_dxgi, 128u64, 999u32)
+    assert parse_dds_err(bad_dxgi.view_of()) == .Some(.InvalidDxgiFormat { raw: 999u32 })
+
+    let bad_dim: Vec<u8> = good.clone()
+    patch_u32_le(mut bad_dim, 132u64, 9u32)
+    assert parse_dds_err(bad_dim.view_of()) == .Some(.InvalidResourceDimension { raw: 9u32 })
+
+    let bad_alpha: Vec<u8> = good.clone()
+    patch_u32_le(mut bad_alpha, 144u64, 9u32)
+    assert parse_dds_err(bad_alpha.view_of()) == .Some(.InvalidAlphaMode { raw: 9u32 })
+
+    // Cubemap array_size * 6 overflow rejected cleanly
+    let bad_cm_ov: Vec<u8> = good.clone()
+    patch_u32_le(mut bad_cm_ov, 136u64, DDS_RESOURCE_MISC_TEXTURECUBE)
+    patch_u32_le(mut bad_cm_ov, 140u64, 0x4000_0000u32)
+    assert parse_dds_err(bad_cm_ov.view_of()) == .Some(.IntegerOverflow)
+}
+
+test "dds_error_layer_mip_data_oob_and_writer_length_mismatch" {
+    let w: DdsWriter = DdsWriter.new_dxgi(
+        8u32, 8u32, .None, DxgiFormat { raw: DXGI_FORMAT_BC7_UNORM },
+        .Some(2u32), .None, false, .Texture2D, .Straight, 0u32,
+    )?
+    w.push_data(dds_make_bytes(80u64, 82u8).view_of())?
+    let good: Vec<u8> = w.finish()?
+
+    let v_trunc: DdsView = DdsView.parse(good.view_of()[0u64..160u64])?
+    let e_data: bool = {
+        let _ = v_trunc.layer_data(0u32)?
+        false
+    } catch {
+        TextureError.DataOutOfBounds { .. } => true,
+        _ => ?,
+    }
+    assert e_data
+
+    let e_layer: bool = {
+        let _ = v_trunc.layer_data(1u32)?
+        false
+    } catch {
+        TextureError.LayerOutOfBounds { layer: 1u32, total: 1u32 } => true,
+        _ => ?,
+    }
+    assert e_layer
+
+    let e_mip: bool = {
+        let _ = v_trunc.mip_data(0u32, 2u32)?
+        false
+    } catch {
+        TextureError.MipOutOfBounds { mip: 2u32, total: 2u32 } => true,
+        _ => ?,
+    }
+    assert e_mip
+
+    // Writer rejects wrong payload length on finish
+    let w_bad: DdsWriter = DdsWriter.new_d3d(4u32, 4u32, .None, .DXT1, .None, 0u32)?
+    w_bad.push_data([1u8, 2u8, 3u8])?
+    let e_wr: bool = {
+        let _ = w_bad.finish()?
+        false
+    } catch {
+        TextureError.DataOutOfBounds { length: 8u64, available: 3u64, .. } => true,
+        _ => ?,
+    }
+    assert e_wr
+}

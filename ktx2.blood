@@ -1,0 +1,1779 @@
+/// Zero-allocation Khronos KTX2 (`KTX 20`) texture container reader (`Ktx2View`,
+/// `LevelIter`, `DfdBlockIter`, `BasicDfdView`, `DfdSampleIter`, `KvdIter`) and
+/// canonical KTX2 v2.0 writer (`Ktx2Writer`) over `std.bytes.Bytes`.
+///
+/// Implements the Khronos KTX File Format Specification v2.0 and Data Format
+/// Specification v1.3:
+/// - 12-byte identifier `\xABKTX 20\xBB\r\n\x1A\n` + 68-byte header (`80` bytes total)
+/// - 24-byte Level Index entries (`max(1, level_count)`) with checked bounds & overflow validation
+/// - Data Format Descriptor (DFD v1.3) blocks, `BasicDfdHeader`, and 16-byte `DfdSample` entries
+/// - Key/Value Data (KVD) with NUL-terminated UTF-8 keys and validated 4-byte zero padding
+/// - Supercompression Global Data (SGD) aligned to 8 bytes
+/// - Full Vulkan `VkFormat` constants & block-layout math (uncompressed, BC1–BC7, ETC2/EAC, ASTC)
+namespace ktx2_dds
+
+/// 12-byte Khronos KTX2 file identifier: `\xABKTX 20\xBB\r\n\x1A\n`.
+pub const KTX2_MAGIC: [u8; 12] = [
+    0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8,
+    0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+]
+
+/// Fixed byte length of the KTX2 file header (12B magic + 68B fields).
+pub const KTX2_HEADER_LEN: u64 = 80u64
+
+/// Fixed byte length of one KTX2 Level Index entry.
+pub const KTX2_LEVEL_INDEX_ENTRY_LEN: u64 = 24u64
+
+/// Fixed byte length of a Khronos DFD block header.
+pub const DFD_BLOCK_HEADER_LEN: u64 = 8u64
+
+/// Fixed byte length of a Khronos Basic DFD header body (excluding block header and samples).
+pub const DFD_BASIC_FIXED_LEN: u64 = 16u64
+
+/// Fixed byte length of one Khronos DFD sample information entry.
+pub const DFD_SAMPLE_LEN: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Vulkan VkFormat Constants (KTX2-allowed formats)
+// ---------------------------------------------------------------------------
+
+pub const VK_FORMAT_UNDEFINED: u32 = 0u32
+pub const VK_FORMAT_R4G4_UNORM_PACK8: u32 = 1u32
+pub const VK_FORMAT_R4G4B4A4_UNORM_PACK16: u32 = 2u32
+pub const VK_FORMAT_B4G4R4A4_UNORM_PACK16: u32 = 3u32
+pub const VK_FORMAT_R5G6B5_UNORM_PACK16: u32 = 4u32
+pub const VK_FORMAT_B5G6R5_UNORM_PACK16: u32 = 5u32
+pub const VK_FORMAT_R5G5B5A1_UNORM_PACK16: u32 = 6u32
+pub const VK_FORMAT_B5G5R5A1_UNORM_PACK16: u32 = 7u32
+pub const VK_FORMAT_A1R5G5B5_UNORM_PACK16: u32 = 8u32
+pub const VK_FORMAT_R8_UNORM: u32 = 9u32
+pub const VK_FORMAT_R8_SNORM: u32 = 10u32
+pub const VK_FORMAT_R8_UINT: u32 = 13u32
+pub const VK_FORMAT_R8_SINT: u32 = 14u32
+pub const VK_FORMAT_R8_SRGB: u32 = 15u32
+pub const VK_FORMAT_R8G8_UNORM: u32 = 16u32
+pub const VK_FORMAT_R8G8_SNORM: u32 = 17u32
+pub const VK_FORMAT_R8G8_UINT: u32 = 20u32
+pub const VK_FORMAT_R8G8_SINT: u32 = 21u32
+pub const VK_FORMAT_R8G8_SRGB: u32 = 22u32
+pub const VK_FORMAT_R8G8B8_UNORM: u32 = 23u32
+pub const VK_FORMAT_R8G8B8_SNORM: u32 = 24u32
+pub const VK_FORMAT_R8G8B8_UINT: u32 = 27u32
+pub const VK_FORMAT_R8G8B8_SINT: u32 = 28u32
+pub const VK_FORMAT_R8G8B8_SRGB: u32 = 29u32
+pub const VK_FORMAT_B8G8R8_UNORM: u32 = 30u32
+pub const VK_FORMAT_B8G8R8_SRGB: u32 = 36u32
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37u32
+pub const VK_FORMAT_R8G8B8A8_SNORM: u32 = 38u32
+pub const VK_FORMAT_R8G8B8A8_UINT: u32 = 41u32
+pub const VK_FORMAT_R8G8B8A8_SINT: u32 = 42u32
+pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43u32
+pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44u32
+pub const VK_FORMAT_B8G8R8A8_SNORM: u32 = 45u32
+pub const VK_FORMAT_B8G8R8A8_UINT: u32 = 48u32
+pub const VK_FORMAT_B8G8R8A8_SINT: u32 = 49u32
+pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50u32
+pub const VK_FORMAT_A8B8G8R8_UNORM_PACK32: u32 = 51u32
+pub const VK_FORMAT_A8B8G8R8_SRGB_PACK32: u32 = 57u32
+pub const VK_FORMAT_A2R10G10B10_UNORM_PACK32: u32 = 58u32
+pub const VK_FORMAT_A2B10G10R10_UNORM_PACK32: u32 = 64u32
+pub const VK_FORMAT_R16_UNORM: u32 = 70u32
+pub const VK_FORMAT_R16_SNORM: u32 = 71u32
+pub const VK_FORMAT_R16_UINT: u32 = 74u32
+pub const VK_FORMAT_R16_SINT: u32 = 75u32
+pub const VK_FORMAT_R16_SFLOAT: u32 = 76u32
+pub const VK_FORMAT_R16G16_UNORM: u32 = 77u32
+pub const VK_FORMAT_R16G16_SNORM: u32 = 78u32
+pub const VK_FORMAT_R16G16_UINT: u32 = 81u32
+pub const VK_FORMAT_R16G16_SINT: u32 = 82u32
+pub const VK_FORMAT_R16G16_SFLOAT: u32 = 83u32
+pub const VK_FORMAT_R16G16B16_UNORM: u32 = 84u32
+pub const VK_FORMAT_R16G16B16_SFLOAT: u32 = 90u32
+pub const VK_FORMAT_R16G16B16A16_UNORM: u32 = 91u32
+pub const VK_FORMAT_R16G16B16A16_SNORM: u32 = 92u32
+pub const VK_FORMAT_R16G16B16A16_UINT: u32 = 95u32
+pub const VK_FORMAT_R16G16B16A16_SINT: u32 = 96u32
+pub const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97u32
+pub const VK_FORMAT_R32_UINT: u32 = 98u32
+pub const VK_FORMAT_R32_SINT: u32 = 99u32
+pub const VK_FORMAT_R32_SFLOAT: u32 = 100u32
+pub const VK_FORMAT_R32G32_UINT: u32 = 101u32
+pub const VK_FORMAT_R32G32_SINT: u32 = 102u32
+pub const VK_FORMAT_R32G32_SFLOAT: u32 = 103u32
+pub const VK_FORMAT_R32G32B32_UINT: u32 = 104u32
+pub const VK_FORMAT_R32G32B32_SINT: u32 = 105u32
+pub const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106u32
+pub const VK_FORMAT_R32G32B32A32_UINT: u32 = 107u32
+pub const VK_FORMAT_R32G32B32A32_SINT: u32 = 108u32
+pub const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109u32
+pub const VK_FORMAT_B10G11R11_UFLOAT_PACK32: u32 = 122u32
+pub const VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: u32 = 123u32
+pub const VK_FORMAT_D16_UNORM: u32 = 124u32
+pub const VK_FORMAT_X8_D24_UNORM_PACK32: u32 = 125u32
+pub const VK_FORMAT_D32_SFLOAT: u32 = 126u32
+pub const VK_FORMAT_S8_UINT: u32 = 127u32
+pub const VK_FORMAT_D16_UNORM_S8_UINT: u32 = 128u32
+pub const VK_FORMAT_D24_UNORM_S8_UINT: u32 = 129u32
+pub const VK_FORMAT_D32_SFLOAT_S8_UINT: u32 = 130u32
+pub const VK_FORMAT_BC1_RGB_UNORM_BLOCK: u32 = 131u32
+pub const VK_FORMAT_BC1_RGB_SRGB_BLOCK: u32 = 132u32
+pub const VK_FORMAT_BC1_RGBA_UNORM_BLOCK: u32 = 133u32
+pub const VK_FORMAT_BC1_RGBA_SRGB_BLOCK: u32 = 134u32
+pub const VK_FORMAT_BC2_UNORM_BLOCK: u32 = 135u32
+pub const VK_FORMAT_BC2_SRGB_BLOCK: u32 = 136u32
+pub const VK_FORMAT_BC3_UNORM_BLOCK: u32 = 137u32
+pub const VK_FORMAT_BC3_SRGB_BLOCK: u32 = 138u32
+pub const VK_FORMAT_BC4_UNORM_BLOCK: u32 = 139u32
+pub const VK_FORMAT_BC4_SNORM_BLOCK: u32 = 140u32
+pub const VK_FORMAT_BC5_UNORM_BLOCK: u32 = 141u32
+pub const VK_FORMAT_BC5_SNORM_BLOCK: u32 = 142u32
+pub const VK_FORMAT_BC6H_UFLOAT_BLOCK: u32 = 143u32
+pub const VK_FORMAT_BC6H_SFLOAT_BLOCK: u32 = 144u32
+pub const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145u32
+pub const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146u32
+pub const VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK: u32 = 147u32
+pub const VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK: u32 = 148u32
+pub const VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: u32 = 149u32
+pub const VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: u32 = 150u32
+pub const VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: u32 = 151u32
+pub const VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK: u32 = 152u32
+pub const VK_FORMAT_EAC_R11_UNORM_BLOCK: u32 = 153u32
+pub const VK_FORMAT_EAC_R11_SNORM_BLOCK: u32 = 154u32
+pub const VK_FORMAT_EAC_R11G11_UNORM_BLOCK: u32 = 155u32
+pub const VK_FORMAT_EAC_R11G11_SNORM_BLOCK: u32 = 156u32
+pub const VK_FORMAT_ASTC_4X4_UNORM_BLOCK: u32 = 157u32
+pub const VK_FORMAT_ASTC_4X4_SRGB_BLOCK: u32 = 158u32
+pub const VK_FORMAT_ASTC_5X4_UNORM_BLOCK: u32 = 159u32
+pub const VK_FORMAT_ASTC_5X4_SRGB_BLOCK: u32 = 160u32
+pub const VK_FORMAT_ASTC_5X5_UNORM_BLOCK: u32 = 161u32
+pub const VK_FORMAT_ASTC_5X5_SRGB_BLOCK: u32 = 162u32
+pub const VK_FORMAT_ASTC_6X5_UNORM_BLOCK: u32 = 163u32
+pub const VK_FORMAT_ASTC_6X5_SRGB_BLOCK: u32 = 164u32
+pub const VK_FORMAT_ASTC_6X6_UNORM_BLOCK: u32 = 165u32
+pub const VK_FORMAT_ASTC_6X6_SRGB_BLOCK: u32 = 166u32
+pub const VK_FORMAT_ASTC_8X5_UNORM_BLOCK: u32 = 167u32
+pub const VK_FORMAT_ASTC_8X5_SRGB_BLOCK: u32 = 168u32
+pub const VK_FORMAT_ASTC_8X6_UNORM_BLOCK: u32 = 169u32
+pub const VK_FORMAT_ASTC_8X6_SRGB_BLOCK: u32 = 170u32
+pub const VK_FORMAT_ASTC_8X8_UNORM_BLOCK: u32 = 171u32
+pub const VK_FORMAT_ASTC_8X8_SRGB_BLOCK: u32 = 172u32
+pub const VK_FORMAT_ASTC_10X5_UNORM_BLOCK: u32 = 173u32
+pub const VK_FORMAT_ASTC_10X5_SRGB_BLOCK: u32 = 174u32
+pub const VK_FORMAT_ASTC_10X6_UNORM_BLOCK: u32 = 175u32
+pub const VK_FORMAT_ASTC_10X6_SRGB_BLOCK: u32 = 176u32
+pub const VK_FORMAT_ASTC_10X8_UNORM_BLOCK: u32 = 177u32
+pub const VK_FORMAT_ASTC_10X8_SRGB_BLOCK: u32 = 178u32
+pub const VK_FORMAT_ASTC_10X10_UNORM_BLOCK: u32 = 179u32
+pub const VK_FORMAT_ASTC_10X10_SRGB_BLOCK: u32 = 180u32
+pub const VK_FORMAT_ASTC_12X10_UNORM_BLOCK: u32 = 181u32
+pub const VK_FORMAT_ASTC_12X10_SRGB_BLOCK: u32 = 182u32
+pub const VK_FORMAT_ASTC_12X12_UNORM_BLOCK: u32 = 183u32
+pub const VK_FORMAT_ASTC_12X12_SRGB_BLOCK: u32 = 184u32
+pub const VK_FORMAT_ASTC_4X4_SFLOAT_BLOCK: u32 = 1000066000u32
+pub const VK_FORMAT_ASTC_8X8_SFLOAT_BLOCK: u32 = 1000066007u32
+pub const VK_FORMAT_ASTC_12X12_SFLOAT_BLOCK: u32 = 1000066013u32
+
+// ---------------------------------------------------------------------------
+// Khronos DFD v1.3 Constants
+// ---------------------------------------------------------------------------
+
+pub const DFD_VENDOR_KHRONOS: u32 = 0u32
+pub const DFD_DESCRIPTOR_BASIC: u32 = 0u32
+pub const DFD_VERSION_BASIC: u16 = 2u16
+
+// Color models
+pub const DFD_MODEL_UNSPECIFIED: u8 = 0u8
+pub const DFD_MODEL_RGBSDA: u8 = 1u8
+pub const DFD_MODEL_YUVSDA: u8 = 2u8
+pub const DFD_MODEL_LABSDA: u8 = 4u8
+pub const DFD_MODEL_BC1A: u8 = 128u8
+pub const DFD_MODEL_BC2: u8 = 129u8
+pub const DFD_MODEL_BC3: u8 = 130u8
+pub const DFD_MODEL_BC4: u8 = 131u8
+pub const DFD_MODEL_BC5: u8 = 132u8
+pub const DFD_MODEL_BC6H: u8 = 133u8
+pub const DFD_MODEL_BC7: u8 = 134u8
+pub const DFD_MODEL_ETC1: u8 = 160u8
+pub const DFD_MODEL_ETC2: u8 = 161u8
+pub const DFD_MODEL_ASTC: u8 = 162u8
+pub const DFD_MODEL_ETC1S: u8 = 163u8
+pub const DFD_MODEL_PVRTC: u8 = 164u8
+pub const DFD_MODEL_PVRTC2: u8 = 165u8
+pub const DFD_MODEL_UASTC: u8 = 166u8
+
+// Color primaries
+pub const DFD_PRIMARIES_UNSPECIFIED: u8 = 0u8
+pub const DFD_PRIMARIES_BT709: u8 = 1u8
+pub const DFD_PRIMARIES_BT601_EBU: u8 = 2u8
+pub const DFD_PRIMARIES_BT601_SMPTE: u8 = 3u8
+pub const DFD_PRIMARIES_BT2020: u8 = 4u8
+pub const DFD_PRIMARIES_CIEXYZ: u8 = 5u8
+pub const DFD_PRIMARIES_ACES: u8 = 6u8
+pub const DFD_PRIMARIES_ACESCC: u8 = 7u8
+pub const DFD_PRIMARIES_DISPLAY_P3: u8 = 10u8
+pub const DFD_PRIMARIES_ADOBE_RGB: u8 = 11u8
+
+// Transfer functions
+pub const DFD_TRANSFER_UNSPECIFIED: u8 = 0u8
+pub const DFD_TRANSFER_LINEAR: u8 = 1u8
+pub const DFD_TRANSFER_SRGB: u8 = 2u8
+pub const DFD_TRANSFER_ITU: u8 = 3u8
+pub const DFD_TRANSFER_HLG_OETF: u8 = 8u8
+pub const DFD_TRANSFER_HLG_EOTF: u8 = 9u8
+pub const DFD_TRANSFER_PQ_EOTF: u8 = 10u8
+pub const DFD_TRANSFER_PQ_OETF: u8 = 11u8
+pub const DFD_TRANSFER_DCIP3: u8 = 12u8
+pub const DFD_TRANSFER_ADOBE_RGB: u8 = 18u8
+
+// Basic DFD flags
+pub const DFD_FLAG_STRAIGHT_ALPHA: u8 = 0u8
+pub const DFD_FLAG_ALPHA_PREMULTIPLIED: u8 = 1u8
+
+// DFD sample channel qualifiers (high nibble of byte 3)
+pub const DFD_QUALIFIER_LINEAR: u8 = 1u8
+pub const DFD_QUALIFIER_EXPONENT: u8 = 2u8
+pub const DFD_QUALIFIER_SIGNED: u8 = 4u8
+pub const DFD_QUALIFIER_FLOAT: u8 = 8u8
+
+// RGBSDA channel IDs (low nibble of byte 3)
+pub const DFD_CHANNEL_RGBSDA_RED: u8 = 0u8
+pub const DFD_CHANNEL_RGBSDA_GREEN: u8 = 1u8
+pub const DFD_CHANNEL_RGBSDA_BLUE: u8 = 2u8
+pub const DFD_CHANNEL_RGBSDA_STENCIL: u8 = 13u8
+pub const DFD_CHANNEL_RGBSDA_DEPTH: u8 = 14u8
+pub const DFD_CHANNEL_RGBSDA_ALPHA: u8 = 15u8
+
+// ---------------------------------------------------------------------------
+// SupercompressionScheme & VkFormatInfo
+// ---------------------------------------------------------------------------
+
+/// Supercompression scheme stored in the KTX2 header.
+@derive(Copy, Eq, Show)
+pub enum SupercompressionScheme {
+    /// No supercompression (`0`).
+    None
+    /// Basis Universal LZ (`1`).
+    BasisLz
+    /// Zstandard (`2`).
+    Zstandard
+    /// ZLIB / Deflate (`3`).
+    Zlib
+    /// Vendor-specific or reserved scheme ID (`raw != 0..=3`).
+    Vendor { pub raw: u32 }
+}
+
+@inline(always)
+pub fn SupercompressionScheme.from_raw(raw: u32) -> SupercompressionScheme {
+    match raw {
+        0u32 => .None,
+        1u32 => .BasisLz,
+        2u32 => .Zstandard,
+        3u32 => .Zlib,
+        _ => .Vendor { raw },
+    }
+}
+
+@inline(always)
+pub fn SupercompressionScheme.to_raw(s: SupercompressionScheme) -> u32 {
+    match s {
+        .None => 0u32,
+        .BasisLz => 1u32,
+        .Zstandard => 2u32,
+        .Zlib => 3u32,
+        .Vendor { raw } => raw,
+    }
+}
+
+/// Texel/block layout metadata for a Vulkan `VkFormat`.
+@derive(Copy, Eq, Show)
+pub struct VkFormatInfo {
+    pub block_width: u32
+    pub block_height: u32
+    pub block_bytes: u32
+    pub type_size: u32
+    pub is_compressed: bool
+    pub is_srgb: bool
+}
+
+/// Lookup texel/block dimensions, block byte size, and `type_size` for common Vulkan `VkFormat`s.
+pub fn vk_format_info(vk_format: u32) -> Option<VkFormatInfo> {
+    match vk_format {
+        9u32 | 10u32 | 13u32 | 14u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 1u32, type_size: 1u32, is_compressed: false, is_srgb: false }),
+        15u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 1u32, type_size: 1u32, is_compressed: false, is_srgb: true }),
+        16u32 | 17u32 | 20u32 | 21u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 2u32, type_size: 1u32, is_compressed: false, is_srgb: false }),
+        22u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 2u32, type_size: 1u32, is_compressed: false, is_srgb: true }),
+        23u32 | 24u32 | 27u32 | 28u32 | 30u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 3u32, type_size: 1u32, is_compressed: false, is_srgb: false }),
+        29u32 | 36u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 3u32, type_size: 1u32, is_compressed: false, is_srgb: true }),
+        37u32 | 38u32 | 41u32 | 42u32 | 44u32 | 45u32 | 48u32 | 49u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 4u32, type_size: 1u32, is_compressed: false, is_srgb: false }),
+        43u32 | 50u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 4u32, type_size: 1u32, is_compressed: false, is_srgb: true }),
+        51u32 | 58u32 | 64u32 | 122u32 | 123u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 4u32, type_size: 4u32, is_compressed: false, is_srgb: false }),
+        57u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 4u32, type_size: 4u32, is_compressed: false, is_srgb: true }),
+        2u32 | 3u32 | 4u32 | 5u32 | 6u32 | 7u32 | 8u32 | 70u32 | 71u32 | 74u32 | 75u32 | 76u32 | 124u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 2u32, type_size: 2u32, is_compressed: false, is_srgb: false }),
+        77u32 | 78u32 | 81u32 | 82u32 | 83u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 4u32, type_size: 2u32, is_compressed: false, is_srgb: false }),
+        84u32 | 90u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 6u32, type_size: 2u32, is_compressed: false, is_srgb: false }),
+        91u32 | 92u32 | 95u32 | 96u32 | 97u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 8u32, type_size: 2u32, is_compressed: false, is_srgb: false }),
+        98u32 | 99u32 | 100u32 | 125u32 | 126u32 | 129u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 4u32, type_size: 4u32, is_compressed: false, is_srgb: false }),
+        101u32 | 102u32 | 103u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 8u32, type_size: 4u32, is_compressed: false, is_srgb: false }),
+        104u32 | 105u32 | 106u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 12u32, type_size: 4u32, is_compressed: false, is_srgb: false }),
+        107u32 | 108u32 | 109u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 16u32, type_size: 4u32, is_compressed: false, is_srgb: false }),
+        127u32 => .Some(VkFormatInfo { block_width: 1u32, block_height: 1u32, block_bytes: 1u32, type_size: 1u32, is_compressed: false, is_srgb: false }),
+        // BC1 & BC4: 4x4 -> 8 bytes
+        131u32 | 133u32 | 139u32 | 140u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 8u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        132u32 | 134u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 8u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        // BC2, BC3, BC5, BC6H, BC7: 4x4 -> 16 bytes
+        135u32 | 137u32 | 141u32 | 142u32 | 143u32 | 144u32 | 145u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        136u32 | 138u32 | 146u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        // ETC2 & EAC: 4x4 -> 8 or 16 bytes
+        147u32 | 149u32 | 153u32 | 154u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 8u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        148u32 | 150u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 8u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        151u32 | 155u32 | 156u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        152u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        // ASTC 2D blocks: all 16 bytes
+        157u32 | 1000066000u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        158u32 => .Some(VkFormatInfo { block_width: 4u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        159u32 => .Some(VkFormatInfo { block_width: 5u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        160u32 => .Some(VkFormatInfo { block_width: 5u32, block_height: 4u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        161u32 => .Some(VkFormatInfo { block_width: 5u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        162u32 => .Some(VkFormatInfo { block_width: 5u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        163u32 => .Some(VkFormatInfo { block_width: 6u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        164u32 => .Some(VkFormatInfo { block_width: 6u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        165u32 => .Some(VkFormatInfo { block_width: 6u32, block_height: 6u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        166u32 => .Some(VkFormatInfo { block_width: 6u32, block_height: 6u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        167u32 => .Some(VkFormatInfo { block_width: 8u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        168u32 => .Some(VkFormatInfo { block_width: 8u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        169u32 => .Some(VkFormatInfo { block_width: 8u32, block_height: 6u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        170u32 => .Some(VkFormatInfo { block_width: 8u32, block_height: 6u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        171u32 | 1000066007u32 => .Some(VkFormatInfo { block_width: 8u32, block_height: 8u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        172u32 => .Some(VkFormatInfo { block_width: 8u32, block_height: 8u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        173u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        174u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 5u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        175u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 6u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        176u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 6u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        177u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 8u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        178u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 8u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        179u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 10u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        180u32 => .Some(VkFormatInfo { block_width: 10u32, block_height: 10u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        181u32 => .Some(VkFormatInfo { block_width: 12u32, block_height: 10u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        182u32 => .Some(VkFormatInfo { block_width: 12u32, block_height: 10u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        183u32 | 1000066013u32 => .Some(VkFormatInfo { block_width: 12u32, block_height: 12u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: false }),
+        184u32 => .Some(VkFormatInfo { block_width: 12u32, block_height: 12u32, block_bytes: 16u32, type_size: 1u32, is_compressed: true, is_srgb: true }),
+        _ => .None,
+    }
+}
+
+/// Compute the uncompressed byte size of mip level `mip_level` in a KTX2 texture
+/// (covering all layers, faces, and 3D slices).
+pub fn ktx2_level_byte_size(
+    vk_format: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    pixel_depth: u32,
+    layer_count: u32,
+    face_count: u32,
+    mip_level: u32,
+) -> Option<u64> {
+    let .Some(info) = vk_format_info(vk_format) else { return .None }
+    if pixel_width == 0u32 || face_count == 0u32 {
+        return .None
+    }
+    let eff_h: u32 = if pixel_height == 0u32 { 1u32 } else { pixel_height }
+    let eff_d: u32 = if pixel_depth == 0u32 { 1u32 } else { pixel_depth }
+    let eff_layers: u64 = if layer_count == 0u32 { 1u64 } else { layer_count.to_u64() }
+
+    let shift: u32 = if mip_level >= 32u32 { 31u32 } else { mip_level }
+    let mw: u32 = if mip_level >= 32u32 { 1u32 } else {
+        let s: u32 = pixel_width >> shift
+        if s == 0u32 { 1u32 } else { s }
+    }
+    let mh: u32 = if mip_level >= 32u32 { 1u32 } else {
+        let s: u32 = eff_h >> shift
+        if s == 0u32 { 1u32 } else { s }
+    }
+    let md: u32 = if mip_level >= 32u32 { 1u32 } else {
+        let s: u32 = eff_d >> shift
+        if s == 0u32 { 1u32 } else { s }
+    }
+
+    let bx: u64 = div_ceil_u32(mw, info.block_width).to_u64()
+    let by: u64 = div_ceil_u32(mh, info.block_height).to_u64()
+    let .Some(slice_bytes) = checked_mul_opt(bx, by) else { return .None }
+    let .Some(slice_bytes2) = checked_mul_opt(slice_bytes, info.block_bytes.to_u64()) else { return .None }
+    let .Some(vol_bytes) = checked_mul_opt(slice_bytes2, md.to_u64()) else { return .None }
+    let .Some(face_bytes) = checked_mul_opt(vol_bytes, face_count.to_u64()) else { return .None }
+    checked_mul_opt(face_bytes, eff_layers)
+}
+
+// ---------------------------------------------------------------------------
+// Ktx2Header (80 bytes) & LevelIndexEntry (24 bytes)
+// ---------------------------------------------------------------------------
+
+/// Decoded 80-byte Khronos KTX2 file header.
+@derive(Copy, Eq, Show)
+pub struct Ktx2Header {
+    /// Vulkan `VkFormat` (`0` = `VK_FORMAT_UNDEFINED`, e.g. Basis Universal).
+    pub vk_format: u32
+    /// Size in bytes of the data type used for endian conversion (`1` for compressed/undefined).
+    pub type_size: u32
+    /// Texture width in texels (`>= 1`).
+    pub pixel_width: u32
+    /// Texture height in texels (`0` for 1D textures).
+    pub pixel_height: u32
+    /// Texture depth in texels (`0` for 1D/2D/cubemap textures).
+    pub pixel_depth: u32
+    /// Number of array layers (`0` for non-array textures).
+    pub layer_count: u32
+    /// Number of cubemap faces (`1` for non-cubemap, `6` for cubemap).
+    pub face_count: u32
+    /// Number of mip levels (`0` means runtime mip generation; 1 stored level).
+    pub level_count: u32
+    /// Supercompression applied to mip level payloads.
+    pub supercompression_scheme: SupercompressionScheme
+    /// File byte offset of the Data Format Descriptor (DFD) section.
+    pub dfd_byte_offset: u32
+    /// Byte length of the DFD section (including its 4-byte `dfdTotalSize` prefix).
+    pub dfd_byte_length: u32
+    /// File byte offset of the Key/Value Data (KVD) section (`0` if absent).
+    pub kvd_byte_offset: u32
+    /// Byte length of the KVD section (`0` if absent).
+    pub kvd_byte_length: u32
+    /// File byte offset of the Supercompression Global Data (SGD) section (`0` if absent).
+    pub sgd_byte_offset: u64
+    /// Byte length of the SGD section (`0` if absent).
+    pub sgd_byte_length: u64
+}
+
+/// Number of stored level index entries (`max(1, level_count)`).
+@inline(always)
+pub fn Ktx2Header.effective_level_count(h: Ktx2Header) -> u32 {
+    if h.level_count == 0u32 { 1u32 } else { h.level_count }
+}
+
+/// Effective array layer count (`max(1, layer_count)`).
+@inline(always)
+pub fn Ktx2Header.effective_layer_count(h: Ktx2Header) -> u32 {
+    if h.layer_count == 0u32 { 1u32 } else { h.layer_count }
+}
+
+/// Effective height in texels (`max(1, pixel_height)`).
+@inline(always)
+pub fn Ktx2Header.effective_height(h: Ktx2Header) -> u32 {
+    if h.pixel_height == 0u32 { 1u32 } else { h.pixel_height }
+}
+
+/// Effective depth in texels (`max(1, pixel_depth)`).
+@inline(always)
+pub fn Ktx2Header.effective_depth(h: Ktx2Header) -> u32 {
+    if h.pixel_depth == 0u32 { 1u32 } else { h.pixel_depth }
+}
+
+@inline(always)
+pub fn Ktx2Header.is_cubemap(h: Ktx2Header) -> bool {
+    h.face_count == 6u32
+}
+
+@inline(always)
+pub fn Ktx2Header.is_array(h: Ktx2Header) -> bool {
+    h.layer_count > 0u32
+}
+
+@inline(always)
+pub fn Ktx2Header.is_3d(h: Ktx2Header) -> bool {
+    h.pixel_depth > 0u32
+}
+
+/// Parse and validate an 80-byte KTX2 header from the beginning of `data`.
+@inline(always)
+pub fn Ktx2Header.parse(data: [u8]) -> Ktx2Header fails { TextureError } {
+    if data.len() < KTX2_HEADER_LEN {
+        fail .Truncated { needed: KTX2_HEADER_LEN, available: data.len() }
+    }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if data[i] != KTX2_MAGIC[i] {
+            fail .InvalidKtx2Magic
+        }
+        i += 1u64
+    }
+
+    let vk_format: u32 = std.bytes.load_u32_le(data, 12u64)
+    let type_size: u32 = std.bytes.load_u32_le(data, 16u64)
+    let pixel_width: u32 = std.bytes.load_u32_le(data, 20u64)
+    let pixel_height: u32 = std.bytes.load_u32_le(data, 24u64)
+    let pixel_depth: u32 = std.bytes.load_u32_le(data, 28u64)
+    let layer_count: u32 = std.bytes.load_u32_le(data, 32u64)
+    let face_count: u32 = std.bytes.load_u32_le(data, 36u64)
+    let level_count: u32 = std.bytes.load_u32_le(data, 40u64)
+    let scheme_raw: u32 = std.bytes.load_u32_le(data, 44u64)
+    let dfd_byte_offset: u32 = std.bytes.load_u32_le(data, 48u64)
+    let dfd_byte_length: u32 = std.bytes.load_u32_le(data, 52u64)
+    let kvd_byte_offset: u32 = std.bytes.load_u32_le(data, 56u64)
+    let kvd_byte_length: u32 = std.bytes.load_u32_le(data, 60u64)
+    let sgd_byte_offset: u64 = std.bytes.load_u64_le(data, 64u64)
+    let sgd_byte_length: u64 = std.bytes.load_u64_le(data, 72u64)
+
+    if pixel_width == 0u32 {
+        fail .ZeroPixelWidth
+    }
+    if face_count != 1u32 && face_count != 6u32 {
+        fail .InvalidFaceCount { face_count }
+    }
+    if pixel_depth > 0u32 && pixel_height == 0u32 {
+        fail .InvalidDimensions { width: pixel_width, height: pixel_height, depth: pixel_depth }
+    }
+    if face_count == 6u32 && (pixel_depth > 0u32 || pixel_height == 0u32) {
+        fail .InvalidFaceCount { face_count }
+    }
+
+    Ktx2Header {
+        vk_format,
+        type_size,
+        pixel_width,
+        pixel_height,
+        pixel_depth,
+        layer_count,
+        face_count,
+        level_count,
+        supercompression_scheme: SupercompressionScheme.from_raw(scheme_raw),
+        dfd_byte_offset,
+        dfd_byte_length,
+        kvd_byte_offset,
+        kvd_byte_length,
+        sgd_byte_offset,
+        sgd_byte_length,
+    }
+}
+
+/// Serialize `h` into an 80-byte slice.
+pub fn Ktx2Header.write_into(h: Ktx2Header, mut dst: [u8]) fails { TextureError } {
+    if dst.len() < KTX2_HEADER_LEN {
+        fail .Truncated { needed: KTX2_HEADER_LEN, available: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        dst[i] = KTX2_MAGIC[i]
+        i += 1u64
+    }
+    std.bytes.store_u32_le_slice(mut dst, 12u64, h.vk_format)
+    std.bytes.store_u32_le_slice(mut dst, 16u64, h.type_size)
+    std.bytes.store_u32_le_slice(mut dst, 20u64, h.pixel_width)
+    std.bytes.store_u32_le_slice(mut dst, 24u64, h.pixel_height)
+    std.bytes.store_u32_le_slice(mut dst, 28u64, h.pixel_depth)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, h.layer_count)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, h.face_count)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, h.level_count)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, h.supercompression_scheme.to_raw())
+    std.bytes.store_u32_le_slice(mut dst, 48u64, h.dfd_byte_offset)
+    std.bytes.store_u32_le_slice(mut dst, 52u64, h.dfd_byte_length)
+    std.bytes.store_u32_le_slice(mut dst, 56u64, h.kvd_byte_offset)
+    std.bytes.store_u32_le_slice(mut dst, 60u64, h.kvd_byte_length)
+    std.bytes.store_u64_le_slice(mut dst, 64u64, h.sgd_byte_offset)
+    std.bytes.store_u64_le_slice(mut dst, 72u64, h.sgd_byte_length)
+}
+
+/// One 24-byte entry from the KTX2 Level Index table.
+@derive(Copy, Eq, Show)
+pub struct LevelIndexEntry {
+    pub byte_offset: u64
+    pub byte_length: u64
+    pub uncompressed_byte_length: u64
+}
+
+@inline(always)
+priv fn load_level_index_entry(buf: [u8], at: u64) -> LevelIndexEntry {
+    LevelIndexEntry {
+        byte_offset: std.bytes.load_u64_le(buf, at),
+        byte_length: std.bytes.load_u64_le(buf, at + 8u64),
+        uncompressed_byte_length: std.bytes.load_u64_le(buf, at + 16u64),
+    }
+}
+
+/// Zero-copy view of one mipmap level yielded by `LevelIter`.
+@derive(Copy, Eq)
+pub struct LevelView {
+    pub index: u32
+    pub byte_offset: u64
+    pub byte_length: u64
+    pub uncompressed_byte_length: u64
+    pub data: [u8]
+}
+
+/// Zero-allocation iterator over a KTX2 texture's mipmap levels (level `0` largest to `N-1` smallest).
+@derive(Copy)
+pub struct LevelIter {
+    priv file: [u8]
+    priv level_count: u32
+    priv next_idx: u32
+}
+
+@inline(always)
+pub fn LevelIter.remaining(it: LevelIter) -> u32 {
+    it.level_count - it.next_idx
+}
+
+@inline(always)
+pub fn LevelIter.next(mut it: LevelIter) -> Option<LevelView> from { it } {
+    if it.next_idx >= it.level_count {
+        return .None
+    }
+    let idx: u32 = it.next_idx
+    it.next_idx = idx + 1u32
+    let at: u64 = KTX2_HEADER_LEN + idx.to_u64() * KTX2_LEVEL_INDEX_ENTRY_LEN
+    let entry: LevelIndexEntry = load_level_index_entry(it.file, at)
+    let slice: [u8] = it.file[entry.byte_offset..entry.byte_offset + entry.byte_length]
+    .Some(LevelView {
+        index: idx,
+        byte_offset: entry.byte_offset,
+        byte_length: entry.byte_length,
+        uncompressed_byte_length: entry.uncompressed_byte_length,
+        data: slice,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Khronos Data Format Descriptor (DFD v1.3) — Zero-Alloc Views & Iterators
+// ---------------------------------------------------------------------------
+
+/// 8-byte header at the start of every Khronos DFD block.
+@derive(Copy, Eq, Show)
+pub struct DfdBlockHeader {
+    /// 17-bit organization identifier (`0` = Khronos).
+    pub vendor_id: u32
+    /// 15-bit descriptor type (`0` = Basic).
+    pub descriptor_type: u32
+    /// Descriptor version (`2` for KTX2 Basic DFD).
+    pub version_number: u16
+    /// Total byte size of this DFD block, including this 8-byte header.
+    pub descriptor_block_size: u16
+}
+
+@inline(always)
+pub fn DfdBlockHeader.is_basic(h: DfdBlockHeader) -> bool {
+    h.vendor_id == DFD_VENDOR_KHRONOS
+        && h.descriptor_type == DFD_DESCRIPTOR_BASIC
+        && h.version_number == DFD_VERSION_BASIC
+}
+
+@inline(always)
+priv fn parse_dfd_block_header(buf: [u8], at: u64) -> DfdBlockHeader {
+    let w0: u32 = std.bytes.load_u32_le(buf, at)
+    let vendor_id: u32 = w0 & 0x0001_FFFFu32
+    let descriptor_type: u32 = (w0 >> 17u32) & 0x7FFFu32
+    let version_number: u16 = std.bytes.load_u16_le(buf, at + 4u64)
+    let descriptor_block_size: u16 = std.bytes.load_u16_le(buf, at + 6u64)
+    DfdBlockHeader {
+        vendor_id,
+        descriptor_type,
+        version_number,
+        descriptor_block_size,
+    }
+}
+
+/// 16-byte Khronos DFD sample entry describing one channel within a texel block.
+@derive(Copy, Eq, Show)
+pub struct DfdSample {
+    /// Offset from start of texel block in bits.
+    pub bit_offset: u16
+    /// Sample width in bits (`1..=255`; encoded on wire as `bit_length - 1`).
+    pub bit_length: u8
+    /// 4-bit channel identifier (meaning depends on `color_model`).
+    pub channel_type: u8
+    /// 4-bit qualifiers (`LINEAR=1`, `EXPONENT=2`, `SIGNED=4`, `FLOAT=8`).
+    pub qualifiers: u8
+    /// 4D sample coordinates within the texel block.
+    pub sample_positions: [u8; 4]
+    /// Sample lower bound (maps to `0.0` or `-1.0`).
+    pub lower: u32
+    /// Sample upper bound (maps to `1.0`).
+    pub upper: u32
+}
+
+/// Create a `DfdSample` with position `[0, 0, 0, 0]`.
+@inline(always)
+pub fn DfdSample.new(
+    bit_offset: u16,
+    bit_length: u8,
+    channel_type: u8,
+    qualifiers: u8,
+    lower: u32,
+    upper: u32,
+) -> DfdSample {
+    DfdSample {
+        bit_offset,
+        bit_length,
+        channel_type,
+        qualifiers,
+        sample_positions: [0u8, 0u8, 0u8, 0u8],
+        lower,
+        upper,
+    }
+}
+
+@inline(always)
+priv fn parse_dfd_sample(buf: [u8], at: u64) -> DfdSample fails { TextureError } {
+    let bit_offset: u16 = std.bytes.load_u16_le(buf, at)
+    let raw_bit_len: u8 = buf[at + 2u64]
+    if raw_bit_len == 255u8 {
+        fail .InvalidSampleBitLength { raw: raw_bit_len }
+    }
+    let bit_length: u8 = raw_bit_len + 1u8
+    let ch_byte: u8 = buf[at + 3u64]
+    let channel_type: u8 = ch_byte & 0x0Fu8
+    let qualifiers: u8 = (ch_byte >> 4u8) & 0x0Fu8
+    let sample_positions: [u8; 4] = [
+        buf[at + 4u64],
+        buf[at + 5u64],
+        buf[at + 6u64],
+        buf[at + 7u64],
+    ]
+    let lower: u32 = std.bytes.load_u32_le(buf, at + 8u64)
+    let upper: u32 = std.bytes.load_u32_le(buf, at + 12u64)
+    DfdSample {
+        bit_offset,
+        bit_length,
+        channel_type,
+        qualifiers,
+        sample_positions,
+        lower,
+        upper,
+    }
+}
+
+/// Zero-allocation iterator over `DfdSample` entries inside a Khronos Basic DFD block.
+@derive(Copy)
+pub struct DfdSampleIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn DfdSampleIter.remaining(it: DfdSampleIter) -> u64 {
+    (it.bytes.len() - it.pos) / DFD_SAMPLE_LEN
+}
+
+@inline(always)
+pub fn DfdSampleIter.next(mut it: DfdSampleIter) -> Option<DfdSample> fails { TextureError } {
+    if it.pos >= it.bytes.len() {
+        return .None
+    }
+    let rem: u64 = it.bytes.len() - it.pos
+    if rem < DFD_SAMPLE_LEN {
+        fail .InvalidDfdSampleLayout { remaining: rem }
+    }
+    let s: DfdSample = parse_dfd_sample(it.bytes, it.pos)?
+    it.pos += DFD_SAMPLE_LEN
+    .Some(s)
+}
+
+/// Fixed 16-byte header of a Khronos Basic DFD block (excluding the 8-byte block header).
+@derive(Copy, Eq, Show)
+pub struct BasicDfdHeader {
+    pub color_model: u8
+    pub color_primaries: u8
+    pub transfer_function: u8
+    pub flags: u8
+    /// Actual texel block dimensions (`1..=255`; stored on wire as `dim - 1`).
+    pub texel_block_dims: [u8; 4]
+    /// Bytes per plane (`bytes_planes[0]` is the texel/block byte size for single-plane formats).
+    pub bytes_planes: [u8; 8]
+    /// Number of 16-byte `DfdSample` entries that follow this header.
+    pub sample_count: u32
+}
+
+@inline(always)
+pub fn BasicDfdHeader.is_alpha_premultiplied(h: BasicDfdHeader) -> bool {
+    (h.flags & DFD_FLAG_ALPHA_PREMULTIPLIED) != 0u8
+}
+
+/// Zero-copy view of a Khronos Basic DFD block (`BasicDfdHeader` + sample slice).
+@derive(Copy)
+pub struct BasicDfdView {
+    pub header: BasicDfdHeader
+    priv samples_bytes: [u8]
+}
+
+/// Zero-allocation iterator over every `DfdSample` in this Basic DFD block.
+@inline(always)
+pub fn BasicDfdView.samples(v: BasicDfdView) -> DfdSampleIter from { v } {
+    DfdSampleIter {
+        bytes: v.samples_bytes,
+        pos: 0u64,
+    }
+}
+
+/// Parse a `BasicDfdView` from the payload slice following an 8-byte Basic `DfdBlockHeader`.
+pub fn BasicDfdView.parse(payload: [u8]) -> BasicDfdView from { payload } fails { TextureError } {
+    if payload.len() < DFD_BASIC_FIXED_LEN {
+        fail .InvalidDfdSampleLayout { remaining: payload.len() }
+    }
+    let rem: u64 = payload.len() - DFD_BASIC_FIXED_LEN
+    if (rem % DFD_SAMPLE_LEN) != 0u64 {
+        fail .InvalidDfdSampleLayout { remaining: rem }
+    }
+    let d0: u8 = payload[4u64]
+    let d1: u8 = payload[5u64]
+    let d2: u8 = payload[6u64]
+    let d3: u8 = payload[7u64]
+    if d0 == 255u8 { fail .InvalidTexelBlockDimension { raw: d0 } }
+    if d1 == 255u8 { fail .InvalidTexelBlockDimension { raw: d1 } }
+    if d2 == 255u8 { fail .InvalidTexelBlockDimension { raw: d2 } }
+    if d3 == 255u8 { fail .InvalidTexelBlockDimension { raw: d3 } }
+
+    let sample_bytes: [u8] = payload[DFD_BASIC_FIXED_LEN..payload.len()]
+    let hdr: BasicDfdHeader = BasicDfdHeader {
+        color_model: payload[0u64],
+        color_primaries: payload[1u64],
+        transfer_function: payload[2u64],
+        flags: payload[3u64],
+        texel_block_dims: [d0 + 1u8, d1 + 1u8, d2 + 1u8, d3 + 1u8],
+        bytes_planes: [
+            payload[8u64],
+            payload[9u64],
+            payload[10u64],
+            payload[11u64],
+            payload[12u64],
+            payload[13u64],
+            payload[14u64],
+            payload[15u64],
+        ],
+        sample_count: (rem / DFD_SAMPLE_LEN).to_u32(),
+    }
+    BasicDfdView {
+        header: hdr,
+        samples_bytes: sample_bytes,
+    }
+}
+
+/// Zero-copy view of one Khronos DFD block yielded by `DfdBlockIter`.
+@derive(Copy)
+pub struct DfdBlockView {
+    pub header: DfdBlockHeader
+    /// Raw block payload immediately following the 8-byte `DfdBlockHeader`.
+    pub payload: [u8]
+}
+
+@inline(always)
+pub fn DfdBlockView.is_basic(b: DfdBlockView) -> bool {
+    b.header.is_basic()
+}
+
+/// Decode this block as a Khronos Basic DFD block, or `.None` if it is a vendor/extension block.
+@inline(always)
+pub fn DfdBlockView.as_basic(b: DfdBlockView) -> Option<BasicDfdView> from { b } fails { TextureError } {
+    if !b.header.is_basic() {
+        return .None
+    }
+    let bv: BasicDfdView = BasicDfdView.parse(b.payload)?
+    .Some(bv)
+}
+
+/// Zero-allocation iterator over DFD blocks inside a KTX2 DFD section (past the 4-byte `dfdTotalSize`).
+@derive(Copy)
+pub struct DfdBlockIter {
+    priv blocks_bytes: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn DfdBlockIter.next(mut it: DfdBlockIter) -> Option<DfdBlockView> from { it } fails { TextureError } {
+    if it.pos >= it.blocks_bytes.len() {
+        return .None
+    }
+    let rem: u64 = it.blocks_bytes.len() - it.pos
+    if rem < DFD_BLOCK_HEADER_LEN {
+        fail .InvalidDfdBlockSize { block_size: 0u16, remaining: rem }
+    }
+    let hdr: DfdBlockHeader = parse_dfd_block_header(it.blocks_bytes, it.pos)
+    let bsz: u64 = hdr.descriptor_block_size.to_u64()
+    if bsz < DFD_BLOCK_HEADER_LEN || bsz > rem {
+        fail .InvalidDfdBlockSize { block_size: hdr.descriptor_block_size, remaining: rem }
+    }
+    let payload: [u8] = it.blocks_bytes[it.pos + DFD_BLOCK_HEADER_LEN..it.pos + bsz]
+    it.pos += bsz
+    .Some(DfdBlockView { header: hdr, payload })
+}
+
+// ---------------------------------------------------------------------------
+// Key/Value Data (KVD) — Zero-Alloc View & Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of one Key/Value Data metadata entry (`key` excludes the NUL separator).
+@derive(Copy, Eq)
+pub struct KvdEntryView {
+    pub key: [u8]
+    pub value: [u8]
+}
+
+/// Zero-allocation iterator over KTX2 Key/Value Data entries with 4-byte alignment padding.
+@derive(Copy)
+pub struct KvdIter {
+    priv kvd_bytes: [u8]
+    priv pos: u64
+}
+
+/// Advance to the next KVD `(key, value)` pair, validating length bounds, NUL key terminator,
+/// and 4-byte alignment padding.
+@inline(always)
+pub fn KvdIter.next(mut it: KvdIter) -> Option<KvdEntryView> from { it } fails { TextureError } {
+    let n: u64 = it.kvd_bytes.len()
+    if it.pos >= n {
+        return .None
+    }
+    let entry_start: u64 = it.pos
+    if n - it.pos < 4u64 {
+        fail .InvalidKvdEntry { offset: entry_start }
+    }
+    let kv_len: u64 = std.bytes.load_u32_le(it.kvd_bytes, it.pos).to_u64()
+    let data_start: u64 = it.pos + 4u64
+    if kv_len == 0u64 || kv_len > n - data_start {
+        fail .InvalidKvdEntry { offset: entry_start }
+    }
+    let data_end: u64 = data_start + kv_len
+    let pad: u64 = (4u64 - (kv_len % 4u64)) % 4u64
+    if pad > n - data_end {
+        fail .InvalidKvdEntry { offset: entry_start }
+    }
+    // Validate 4-byte padding bytes are NUL per KTX2 spec.
+    let p: u64 = 0u64
+    while p < pad {
+        if it.kvd_bytes[data_end + p] != 0u8 {
+            fail .InvalidKvdEntry { offset: data_end + p }
+        }
+        p += 1u64
+    }
+
+    // Find NUL separator between UTF-8 key and value bytes.
+    let nul_at: u64 = data_start
+    while nul_at < data_end && it.kvd_bytes[nul_at] != 0u8 {
+        nul_at += 1u64
+    }
+    if nul_at >= data_end {
+        fail .InvalidKvdEntry { offset: entry_start }
+    }
+    let key: [u8] = it.kvd_bytes[data_start..nul_at]
+    let value: [u8] = it.kvd_bytes[nul_at + 1u64..data_end]
+    it.pos = data_end + pad
+    .Some(KvdEntryView { key, value })
+}
+
+// ---------------------------------------------------------------------------
+// Ktx2View — Zero-Allocation Validated Container View
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, zero-allocation validated view over an entire Khronos KTX2 file buffer.
+///
+/// `Ktx2View.parse` eagerly validates:
+/// 1. 12-byte magic signature and 80-byte header dimensions / `face_count` (`1` or `6`).
+/// 2. Level Index table bounds and every mip level's `[byte_offset .. byte_offset + byte_length]`.
+/// 3. DFD section bounds, `dfdTotalSize`, every DFD block header, and all Basic DFD headers/samples.
+/// 4. KVD section bounds, entry lengths, NUL key terminators, and 4-byte zero padding.
+/// 5. SGD section bounds.
+///
+/// Subsequent iteration over levels, DFD blocks, samples, KVD pairs, and SGD requires
+/// **0 heap allocations** (proven by `@budget(max_heap_allocs: 0)`).
+@derive(Copy)
+pub struct Ktx2View {
+    pub header: Ktx2Header
+    priv file: [u8]
+}
+
+/// Parse and eagerly validate a KTX2 buffer with zero heap allocations.
+pub fn Ktx2View.parse(data: [u8]) -> Ktx2View from { data } fails { TextureError } {
+    let hdr: Ktx2Header = Ktx2Header.parse(data)?
+    let file_len: u64 = data.len()
+
+    // 1. Validate Level Index table bounds.
+    let eff_levels: u64 = hdr.effective_level_count().to_u64()
+    let li_bytes: u64 = checked_mul_u64(eff_levels, KTX2_LEVEL_INDEX_ENTRY_LEN)?
+    let li_end: u64 = checked_add_u64(KTX2_HEADER_LEN, li_bytes)?
+    if li_end > file_len {
+        fail .SectionOutOfBounds {
+            section: SECTION_LEVEL_INDEX,
+            offset: KTX2_HEADER_LEN,
+            length: li_bytes,
+            file_len,
+        }
+    }
+
+    // 2. Validate every level's payload range.
+    let lvl_idx: u64 = 0u64
+    while lvl_idx < eff_levels {
+        let entry: LevelIndexEntry = load_level_index_entry(
+            data,
+            KTX2_HEADER_LEN + lvl_idx * KTX2_LEVEL_INDEX_ENTRY_LEN,
+        )
+        let lvl_end: u64 = checked_add_u64(entry.byte_offset, entry.byte_length)?
+        if lvl_end > file_len {
+            fail .SectionOutOfBounds {
+                section: SECTION_LEVEL_DATA,
+                offset: entry.byte_offset,
+                length: entry.byte_length,
+                file_len,
+            }
+        }
+        lvl_idx += 1u64
+    }
+
+    // 3. Validate DFD section bounds, dfdTotalSize, and every DFD block & Basic sample.
+    let dfd_off: u64 = hdr.dfd_byte_offset.to_u64()
+    let dfd_len: u64 = hdr.dfd_byte_length.to_u64()
+    if dfd_len < 4u64 {
+        fail .InvalidDfdTotalSize { declared: 0u32, section_len: hdr.dfd_byte_length }
+    }
+    let dfd_end: u64 = checked_add_u64(dfd_off, dfd_len)?
+    if dfd_end > file_len {
+        fail .SectionOutOfBounds {
+            section: SECTION_DFD,
+            offset: dfd_off,
+            length: dfd_len,
+            file_len,
+        }
+    }
+    let dfd_total_size: u32 = std.bytes.load_u32_le(data, dfd_off)
+    if dfd_total_size != hdr.dfd_byte_length {
+        fail .InvalidDfdTotalSize { declared: dfd_total_size, section_len: hdr.dfd_byte_length }
+    }
+    let dfd_it: DfdBlockIter = DfdBlockIter {
+        blocks_bytes: data[dfd_off + 4u64..dfd_end],
+        pos: 0u64,
+    }
+    loop {
+        let .Some(blk) = dfd_it.next()? else { break }
+        if blk.is_basic() {
+            let bv: BasicDfdView = BasicDfdView.parse(blk.payload)?
+            let sit: DfdSampleIter = bv.samples()
+            loop {
+                let .Some(_) = sit.next()? else { break }
+            }
+        }
+    }
+
+    // 4. Validate KVD section bounds and all key/value entries + 4B padding.
+    let kvd_off: u64 = hdr.kvd_byte_offset.to_u64()
+    let kvd_len: u64 = hdr.kvd_byte_length.to_u64()
+    let kvd_end: u64 = checked_add_u64(kvd_off, kvd_len)?
+    if kvd_end > file_len {
+        fail .SectionOutOfBounds {
+            section: SECTION_KVD,
+            offset: kvd_off,
+            length: kvd_len,
+            file_len,
+        }
+    }
+    if kvd_len > 0u64 {
+        let kit: KvdIter = KvdIter {
+            kvd_bytes: data[kvd_off..kvd_end],
+            pos: 0u64,
+        }
+        loop {
+            let .Some(_) = kit.next()? else { break }
+        }
+    }
+
+    // 5. Validate SGD section bounds.
+    let sgd_end: u64 = checked_add_u64(hdr.sgd_byte_offset, hdr.sgd_byte_length)?
+    if sgd_end > file_len {
+        fail .SectionOutOfBounds {
+            section: SECTION_SGD,
+            offset: hdr.sgd_byte_offset,
+            length: hdr.sgd_byte_length,
+            file_len,
+        }
+    }
+
+    Ktx2View { header: hdr, file: data }
+}
+
+/// Raw backing KTX2 file bytes.
+@inline(always)
+pub fn Ktx2View.data(v: Ktx2View) -> [u8] from { v } {
+    v.file
+}
+
+/// Parsed 80-byte KTX2 header.
+@inline(always)
+pub fn Ktx2View.header(v: Ktx2View) -> Ktx2Header {
+    v.header
+}
+
+/// Zero-alloc iterator over mip levels (`0` largest to `N-1` smallest).
+@inline(always)
+pub fn Ktx2View.levels(v: Ktx2View) -> LevelIter from { v } {
+    LevelIter {
+        file: v.file,
+        level_count: v.header.effective_level_count(),
+        next_idx: 0u32,
+    }
+}
+
+/// Random-access zero-alloc lookup of mip level `index`.
+@inline(always)
+pub fn Ktx2View.level(v: Ktx2View, index: u32) -> LevelView from { v } fails { TextureError } {
+    let total: u32 = v.header.effective_level_count()
+    if index >= total {
+        fail .LevelOutOfBounds { level: index, total }
+    }
+    let at: u64 = KTX2_HEADER_LEN + index.to_u64() * KTX2_LEVEL_INDEX_ENTRY_LEN
+    let entry: LevelIndexEntry = load_level_index_entry(v.file, at)
+    LevelView {
+        index,
+        byte_offset: entry.byte_offset,
+        byte_length: entry.byte_length,
+        uncompressed_byte_length: entry.uncompressed_byte_length,
+        data: v.file[entry.byte_offset..entry.byte_offset + entry.byte_length],
+    }
+}
+
+/// Raw DFD section slice (including the 4-byte `dfdTotalSize` prefix).
+@inline(always)
+pub fn Ktx2View.dfd_bytes(v: Ktx2View) -> [u8] from { v } {
+    let off: u64 = v.header.dfd_byte_offset.to_u64()
+    let len: u64 = v.header.dfd_byte_length.to_u64()
+    v.file[off..off + len]
+}
+
+/// Zero-alloc iterator over DFD blocks in this file.
+@inline(always)
+pub fn Ktx2View.dfd_blocks(v: Ktx2View) -> DfdBlockIter from { v } {
+    let off: u64 = v.header.dfd_byte_offset.to_u64()
+    let len: u64 = v.header.dfd_byte_length.to_u64()
+    DfdBlockIter {
+        blocks_bytes: v.file[off + 4u64..off + len],
+        pos: 0u64,
+    }
+}
+
+/// Return the first Khronos Basic DFD block, if present.
+pub fn Ktx2View.basic_dfd(v: Ktx2View) -> Option<BasicDfdView> from { v } fails { TextureError } {
+    let start: u64 = v.header.dfd_byte_offset.to_u64() + 4u64
+    let end: u64 = v.header.dfd_byte_offset.to_u64() + v.header.dfd_byte_length.to_u64()
+    let pos: u64 = start
+    while pos < end {
+        let rem: u64 = end - pos
+        if rem < DFD_BLOCK_HEADER_LEN {
+            fail .InvalidDfdBlockSize { block_size: 0u16, remaining: rem }
+        }
+        let hdr: DfdBlockHeader = parse_dfd_block_header(v.file, pos)
+        let bsz: u64 = hdr.descriptor_block_size.to_u64()
+        if bsz < DFD_BLOCK_HEADER_LEN || bsz > rem {
+            fail .InvalidDfdBlockSize { block_size: hdr.descriptor_block_size, remaining: rem }
+        }
+        if hdr.is_basic() {
+            let payload: [u8] = v.file[pos + DFD_BLOCK_HEADER_LEN..pos + bsz]
+            let bv: BasicDfdView = BasicDfdView.parse(payload)?
+            return .Some(bv)
+        }
+        pos += bsz
+    }
+    .None
+}
+
+/// Raw KVD section slice (empty if `kvd_byte_length == 0`).
+@inline(always)
+pub fn Ktx2View.kvd_bytes(v: Ktx2View) -> [u8] from { v } {
+    let off: u64 = v.header.kvd_byte_offset.to_u64()
+    let len: u64 = v.header.kvd_byte_length.to_u64()
+    v.file[off..off + len]
+}
+
+/// Zero-alloc iterator over Key/Value Data metadata pairs.
+@inline(always)
+pub fn Ktx2View.kvd_entries(v: Ktx2View) -> KvdIter from { v } {
+    let off: u64 = v.header.kvd_byte_offset.to_u64()
+    let len: u64 = v.header.kvd_byte_length.to_u64()
+    KvdIter {
+        kvd_bytes: v.file[off..off + len],
+        pos: 0u64,
+    }
+}
+
+/// Zero-alloc lookup of the first KVD entry whose key equals `key` (e.g. `"KTXwriter"`).
+pub fn Ktx2View.find_kvd(v: Ktx2View, key: [u8]) -> Option<[u8]> from { v } {
+    let start: u64 = v.header.kvd_byte_offset.to_u64()
+    let end: u64 = start + v.header.kvd_byte_length.to_u64()
+    let pos: u64 = start
+    while pos < end {
+        if end - pos < 4u64 {
+            return .None
+        }
+        let kv_len: u64 = std.bytes.load_u32_le(v.file, pos).to_u64()
+        let data_start: u64 = pos + 4u64
+        if kv_len == 0u64 || kv_len > end - data_start {
+            return .None
+        }
+        let data_end: u64 = data_start + kv_len
+        let pad: u64 = (4u64 - (kv_len % 4u64)) % 4u64
+        if pad > end - data_end {
+            return .None
+        }
+        let nul_at: u64 = data_start
+        while nul_at < data_end && v.file[nul_at] != 0u8 {
+            nul_at += 1u64
+        }
+        if nul_at >= data_end {
+            return .None
+        }
+        if slice_eq(v.file[data_start..nul_at], key) {
+            return .Some(v.file[nul_at + 1u64..data_end])
+        }
+        pos = data_end + pad
+    }
+    .None
+}
+
+/// Raw Supercompression Global Data (SGD) slice (empty if `sgd_byte_length == 0`).
+@inline(always)
+pub fn Ktx2View.sgd_bytes(v: Ktx2View) -> [u8] from { v } {
+    let off: u64 = v.header.sgd_byte_offset
+    let len: u64 = v.header.sgd_byte_length
+    v.file[off..off + len]
+}
+
+// ---------------------------------------------------------------------------
+// Canonical KTX2 v2.0 Writer (`Ktx2Writer`) over `std.bytes.Bytes`
+// ---------------------------------------------------------------------------
+
+/// Configuration for building a canonical Khronos KTX2 v2.0 file with `Ktx2Writer`.
+@derive(Copy, Eq, Show)
+pub struct Ktx2WriterConfig {
+    pub vk_format: u32
+    pub type_size: u32
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub pixel_depth: u32
+    pub layer_count: u32
+    pub face_count: u32
+    pub supercompression_scheme: SupercompressionScheme
+}
+
+/// Convenience constructor for a 2D KTX2 texture (`face_count = 1`, `pixel_depth = 0`).
+pub fn Ktx2WriterConfig.texture_2d(vk_format: u32, width: u32, height: u32) -> Ktx2WriterConfig {
+    let ts: u32 = match vk_format_info(vk_format) {
+        .Some(info) => info.type_size,
+        .None => 1u32,
+    }
+    Ktx2WriterConfig {
+        vk_format,
+        type_size: ts,
+        pixel_width: width,
+        pixel_height: height,
+        pixel_depth: 0u32,
+        layer_count: 0u32,
+        face_count: 1u32,
+        supercompression_scheme: .None,
+    }
+}
+
+/// Convenience constructor for a 2D cubemap KTX2 texture (`face_count = 6`).
+pub fn Ktx2WriterConfig.cubemap(vk_format: u32, size: u32) -> Ktx2WriterConfig {
+    let ts: u32 = match vk_format_info(vk_format) {
+        .Some(info) => info.type_size,
+        .None => 1u32,
+    }
+    Ktx2WriterConfig {
+        vk_format,
+        type_size: ts,
+        pixel_width: size,
+        pixel_height: size,
+        pixel_depth: 0u32,
+        layer_count: 0u32,
+        face_count: 6u32,
+        supercompression_scheme: .None,
+    }
+}
+
+/// Convenience constructor for a 2D array KTX2 texture (`layer_count >= 1`).
+pub fn Ktx2WriterConfig.texture_2d_array(
+    vk_format: u32,
+    width: u32,
+    height: u32,
+    layer_count: u32,
+) -> Ktx2WriterConfig {
+    let ts: u32 = match vk_format_info(vk_format) {
+        .Some(info) => info.type_size,
+        .None => 1u32,
+    }
+    Ktx2WriterConfig {
+        vk_format,
+        type_size: ts,
+        pixel_width: width,
+        pixel_height: height,
+        pixel_depth: 0u32,
+        layer_count,
+        face_count: 1u32,
+        supercompression_scheme: .None,
+    }
+}
+
+/// Convenience constructor for a 3D volume KTX2 texture.
+pub fn Ktx2WriterConfig.texture_3d(
+    vk_format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> Ktx2WriterConfig {
+    let ts: u32 = match vk_format_info(vk_format) {
+        .Some(info) => info.type_size,
+        .None => 1u32,
+    }
+    Ktx2WriterConfig {
+        vk_format,
+        type_size: ts,
+        pixel_width: width,
+        pixel_height: height,
+        pixel_depth: depth,
+        layer_count: 0u32,
+        face_count: 1u32,
+        supercompression_scheme: .None,
+    }
+}
+
+priv struct KvdPair {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+priv struct LevelPayload {
+    pub data: Vec<u8>
+    pub uncompressed_byte_length: u64
+}
+
+/// Canonical Khronos KTX2 v2.0 writer backed by `std.bytes.Bytes`.
+///
+/// Emits files in strict Khronos KTX2 v2.0 section order:
+/// 1. 80-byte Header
+/// 2. Level Index (`24B * max(1, level_count)` in mip order `0..N-1`)
+/// 3. Data Format Descriptor (DFD v1.3, 4-byte aligned)
+/// 4. Key/Value Data (sorted lexicographically by UTF-8 key, each entry 4-byte zero padded)
+/// 5. Supercompression Global Data (8-byte aligned when non-empty)
+/// 6. Mip Level Data (stored smallest-to-largest mip with `lcm(block_bytes, 4)` alignment)
+pub struct Ktx2Writer {
+    priv cfg: Ktx2WriterConfig
+    priv dfd_header: BasicDfdHeader
+    priv dfd_samples: Vec<DfdSample>
+    priv kvd: Vec<KvdPair>
+    priv sgd: Vec<u8>
+    priv levels: Vec<LevelPayload>
+}
+
+priv fn build_default_dfd(vk_format: u32) -> (BasicDfdHeader, Vec<DfdSample>) {
+    let samples: Vec<DfdSample> = []
+    let info_opt: Option<VkFormatInfo> = vk_format_info(vk_format)
+    let is_srgb: bool = match info_opt {
+        .Some(i) => i.is_srgb,
+        .None => false,
+    }
+    let transfer: u8 = if is_srgb { DFD_TRANSFER_SRGB } else { DFD_TRANSFER_LINEAR }
+    let bw: u8 = match info_opt {
+        .Some(i) => i.block_width.to_u8(),
+        .None => 1u8,
+    }
+    let bh: u8 = match info_opt {
+        .Some(i) => i.block_height.to_u8(),
+        .None => 1u8,
+    }
+    let bp0: u8 = match info_opt {
+        .Some(i) => i.block_bytes.to_u8(),
+        .None => 4u8,
+    }
+
+    let model: u8 = DFD_MODEL_RGBSDA
+    if vk_format == VK_FORMAT_R8G8B8A8_UNORM || vk_format == VK_FORMAT_R8G8B8A8_SRGB {
+        let a_qual: u8 = if is_srgb { DFD_QUALIFIER_LINEAR } else { 0u8 }
+        samples.push(DfdSample.new(0u16, 8u8, DFD_CHANNEL_RGBSDA_RED, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(8u16, 8u8, DFD_CHANNEL_RGBSDA_GREEN, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(16u16, 8u8, DFD_CHANNEL_RGBSDA_BLUE, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(24u16, 8u8, DFD_CHANNEL_RGBSDA_ALPHA, a_qual, 0u32, 255u32))
+    } else if vk_format == VK_FORMAT_B8G8R8A8_UNORM || vk_format == VK_FORMAT_B8G8R8A8_SRGB {
+        let a_qual: u8 = if is_srgb { DFD_QUALIFIER_LINEAR } else { 0u8 }
+        samples.push(DfdSample.new(0u16, 8u8, DFD_CHANNEL_RGBSDA_BLUE, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(8u16, 8u8, DFD_CHANNEL_RGBSDA_GREEN, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(16u16, 8u8, DFD_CHANNEL_RGBSDA_RED, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(24u16, 8u8, DFD_CHANNEL_RGBSDA_ALPHA, a_qual, 0u32, 255u32))
+    } else if vk_format == VK_FORMAT_R8_UNORM || vk_format == VK_FORMAT_R8_SRGB {
+        samples.push(DfdSample.new(0u16, 8u8, DFD_CHANNEL_RGBSDA_RED, 0u8, 0u32, 255u32))
+    } else if vk_format == VK_FORMAT_R8G8_UNORM || vk_format == VK_FORMAT_R8G8_SRGB {
+        samples.push(DfdSample.new(0u16, 8u8, DFD_CHANNEL_RGBSDA_RED, 0u8, 0u32, 255u32))
+        samples.push(DfdSample.new(8u16, 8u8, DFD_CHANNEL_RGBSDA_GREEN, 0u8, 0u32, 255u32))
+    } else if vk_format == VK_FORMAT_R16G16B16A16_SFLOAT {
+        let q: u8 = DFD_QUALIFIER_FLOAT | DFD_QUALIFIER_SIGNED
+        samples.push(DfdSample.new(0u16, 16u8, DFD_CHANNEL_RGBSDA_RED, q, 0xBF80_0000u32, 0x3F80_0000u32))
+        samples.push(DfdSample.new(16u16, 16u8, DFD_CHANNEL_RGBSDA_GREEN, q, 0xBF80_0000u32, 0x3F80_0000u32))
+        samples.push(DfdSample.new(32u16, 16u8, DFD_CHANNEL_RGBSDA_BLUE, q, 0xBF80_0000u32, 0x3F80_0000u32))
+        samples.push(DfdSample.new(48u16, 16u8, DFD_CHANNEL_RGBSDA_ALPHA, q, 0xBF80_0000u32, 0x3F80_0000u32))
+    } else if vk_format == VK_FORMAT_R32G32B32A32_SFLOAT {
+        let q: u8 = DFD_QUALIFIER_FLOAT | DFD_QUALIFIER_SIGNED
+        samples.push(DfdSample.new(0u16, 32u8, DFD_CHANNEL_RGBSDA_RED, q, 0xBF80_0000u32, 0x3F80_0000u32))
+        samples.push(DfdSample.new(32u16, 32u8, DFD_CHANNEL_RGBSDA_GREEN, q, 0xBF80_0000u32, 0x3F80_0000u32))
+        samples.push(DfdSample.new(64u16, 32u8, DFD_CHANNEL_RGBSDA_BLUE, q, 0xBF80_0000u32, 0x3F80_0000u32))
+        samples.push(DfdSample.new(96u16, 32u8, DFD_CHANNEL_RGBSDA_ALPHA, q, 0xBF80_0000u32, 0x3F80_0000u32))
+    } else if vk_format >= 131u32 && vk_format <= 134u32 {
+        model = DFD_MODEL_BC1A
+        let ch: u8 = if vk_format <= 132u32 { 0u8 } else { 1u8 }
+        samples.push(DfdSample.new(0u16, 64u8, ch, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else if vk_format == 135u32 || vk_format == 136u32 {
+        model = DFD_MODEL_BC2
+        let a_qual: u8 = if is_srgb { DFD_QUALIFIER_LINEAR } else { 0u8 }
+        samples.push(DfdSample.new(0u16, 64u8, 15u8, a_qual, 0u32, 0xFFFF_FFFFu32))
+        samples.push(DfdSample.new(64u16, 64u8, 0u8, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else if vk_format == 137u32 || vk_format == 138u32 {
+        model = DFD_MODEL_BC3
+        let a_qual: u8 = if is_srgb { DFD_QUALIFIER_LINEAR } else { 0u8 }
+        samples.push(DfdSample.new(0u16, 64u8, 15u8, a_qual, 0u32, 0xFFFF_FFFFu32))
+        samples.push(DfdSample.new(64u16, 64u8, 0u8, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else if vk_format == 139u32 || vk_format == 140u32 {
+        model = DFD_MODEL_BC4
+        let q: u8 = if vk_format == 140u32 { DFD_QUALIFIER_SIGNED } else { 0u8 }
+        let lo: u32 = if vk_format == 140u32 { 0x8000_0001u32 } else { 0u32 }
+        let hi: u32 = if vk_format == 140u32 { 0x7FFF_FFFFu32 } else { 0xFFFF_FFFFu32 }
+        samples.push(DfdSample.new(0u16, 64u8, 0u8, q, lo, hi))
+    } else if vk_format == 141u32 || vk_format == 142u32 {
+        model = DFD_MODEL_BC5
+        let q: u8 = if vk_format == 142u32 { DFD_QUALIFIER_SIGNED } else { 0u8 }
+        let lo: u32 = if vk_format == 142u32 { 0x8000_0001u32 } else { 0u32 }
+        let hi: u32 = if vk_format == 142u32 { 0x7FFF_FFFFu32 } else { 0xFFFF_FFFFu32 }
+        samples.push(DfdSample.new(0u16, 64u8, 0u8, q, lo, hi))
+        samples.push(DfdSample.new(64u16, 64u8, 1u8, q, lo, hi))
+    } else if vk_format == 143u32 || vk_format == 144u32 {
+        model = DFD_MODEL_BC6H
+        let q: u8 = if vk_format == 144u32 { DFD_QUALIFIER_FLOAT | DFD_QUALIFIER_SIGNED } else { DFD_QUALIFIER_FLOAT }
+        let lo: u32 = if vk_format == 144u32 { 0xBF80_0000u32 } else { 0u32 }
+        samples.push(DfdSample.new(0u16, 128u8, 0u8, q, lo, 0x3F80_0000u32))
+    } else if vk_format == 145u32 || vk_format == 146u32 {
+        model = DFD_MODEL_BC7
+        samples.push(DfdSample.new(0u16, 128u8, 0u8, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else if vk_format >= 157u32 && vk_format <= 184u32 {
+        model = DFD_MODEL_ASTC
+        samples.push(DfdSample.new(0u16, 128u8, 0u8, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else if vk_format >= 147u32 && vk_format <= 156u32 {
+        model = DFD_MODEL_ETC2
+        samples.push(DfdSample.new(0u16, (bp0.to_u16() * 8u16).to_u8(), 0u8, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else if vk_format == VK_FORMAT_UNDEFINED {
+        model = DFD_MODEL_ETC1S
+        samples.push(DfdSample.new(0u16, 64u8, 0u8, 0u8, 0u32, 0xFFFF_FFFFu32))
+    } else {
+        samples.push(DfdSample.new(0u16, 8u8, DFD_CHANNEL_RGBSDA_RED, 0u8, 0u32, 255u32))
+    }
+
+    let hdr: BasicDfdHeader = BasicDfdHeader {
+        color_model: model,
+        color_primaries: DFD_PRIMARIES_BT709,
+        transfer_function: transfer,
+        flags: DFD_FLAG_STRAIGHT_ALPHA,
+        texel_block_dims: [bw, bh, 1u8, 1u8],
+        bytes_planes: [bp0, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        sample_count: samples.len().to_u32(),
+    }
+    (hdr, samples)
+}
+
+/// Create a new `Ktx2Writer` validating dimensions and `face_count`.
+pub fn Ktx2Writer.new(cfg: Ktx2WriterConfig) -> Ktx2Writer fails { TextureError } {
+    if cfg.pixel_width == 0u32 {
+        fail .ZeroPixelWidth
+    }
+    if cfg.face_count != 1u32 && cfg.face_count != 6u32 {
+        fail .InvalidFaceCount { face_count: cfg.face_count }
+    }
+    if cfg.pixel_depth > 0u32 && cfg.pixel_height == 0u32 {
+        fail .InvalidDimensions {
+            width: cfg.pixel_width,
+            height: cfg.pixel_height,
+            depth: cfg.pixel_depth,
+        }
+    }
+    if cfg.face_count == 6u32 && (cfg.pixel_depth > 0u32 || cfg.pixel_height == 0u32) {
+        fail .InvalidFaceCount { face_count: cfg.face_count }
+    }
+
+    let (dfd_header, dfd_samples): (BasicDfdHeader, Vec<DfdSample>) = build_default_dfd(cfg.vk_format)
+    Ktx2Writer {
+        cfg,
+        dfd_header,
+        dfd_samples,
+        kvd: [],
+        sgd: [],
+        levels: [],
+    }
+}
+
+/// Override the Basic DFD header and sample list explicitly.
+pub fn Ktx2Writer.set_basic_dfd(
+    mut w: Ktx2Writer,
+    header: BasicDfdHeader,
+    samples: [DfdSample],
+) fails { TextureError } {
+    if header.texel_block_dims[0u64] == 0u8
+        || header.texel_block_dims[1u64] == 0u8
+        || header.texel_block_dims[2u64] == 0u8
+        || header.texel_block_dims[3u64] == 0u8
+    {
+        fail .InvalidTexelBlockDimension { raw: 255u8 }
+    }
+    let copied: Vec<DfdSample> = Vec.with_capacity<DfdSample>(samples.len())
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let s: DfdSample = samples[i]
+        if s.bit_length == 0u8 {
+            fail .InvalidSampleBitLength { raw: 255u8 }
+        }
+        copied.push(s)
+        i += 1u64
+    }
+    let h2: BasicDfdHeader = header
+    h2.sample_count = copied.len().to_u32()
+    w.dfd_header = h2
+    w.dfd_samples = copied
+}
+
+/// Add a Key/Value Data metadata entry (keys are automatically sorted on `finish`).
+pub fn Ktx2Writer.add_kvd(mut w: Ktx2Writer, key: [u8], value: [u8]) fails { TextureError } {
+    if key.len() == 0u64 || slice_contains_byte(key, 0u8) {
+        fail .InvalidKvdKey
+    }
+    let kvec: Vec<u8> = Vec.with_capacity<u8>(key.len())
+    let i: u64 = 0u64
+    while i < key.len() {
+        kvec.push(key[i])
+        i += 1u64
+    }
+    let vvec: Vec<u8> = Vec.with_capacity<u8>(value.len())
+    let j: u64 = 0u64
+    while j < value.len() {
+        vvec.push(value[j])
+        j += 1u64
+    }
+    w.kvd.push(KvdPair { key: kvec, value: vvec })
+}
+
+/// Set the Supercompression Global Data (SGD) bytes (written 8-byte aligned on `finish`).
+pub fn Ktx2Writer.set_sgd(mut w: Ktx2Writer, sgd: [u8]) {
+    let out: Vec<u8> = Vec.with_capacity<u8>(sgd.len())
+    let i: u64 = 0u64
+    while i < sgd.len() {
+        out.push(sgd[i])
+        i += 1u64
+    }
+    w.sgd = out
+}
+
+/// Append a mipmap level in order (`0` largest, `1`, ..., `N-1` smallest).
+pub fn Ktx2Writer.add_level(
+    mut w: Ktx2Writer,
+    data: [u8],
+    uncompressed_byte_length: u64,
+) {
+    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        copy.push(data[i])
+        i += 1u64
+    }
+    w.levels.push(LevelPayload { data: copy, uncompressed_byte_length })
+}
+
+priv fn push_zero_pad(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn pad_to_align(mut out: std.bytes.Bytes, align: u64) fails { TextureError } {
+    let target: u64 = align_up_u64(out.len(), align)?
+    if target > out.len() {
+        push_zero_pad(mut out, target - out.len())
+    }
+}
+
+/// Finalize and emit a canonical KTX2 v2.0 container as `std.bytes.Bytes`.
+pub fn Ktx2Writer.finish_bytes(move w: Ktx2Writer) -> std.bytes.Bytes fails { TextureError } {
+    if w.levels.len() == 0u64 {
+        fail .InvalidWriterInput
+    }
+    let level_count: u32 = w.levels.len().to_u32()
+
+    // Compute level alignment per KTX2 spec: lcm(texel_block_size, 4), or 1 when supercompressed.
+    let level_align: u64 = match w.cfg.supercompression_scheme {
+        .None => {
+            let blk_b: u64 = if w.dfd_header.bytes_planes[0u64] > 0u8 {
+                w.dfd_header.bytes_planes[0u64].to_u64()
+            } else {
+                4u64
+            }
+            let a: u64 = lcm_u64(blk_b, 4u64)
+            if a == 0u64 { 4u64 } else { a }
+        },
+        _ => 1u64,
+    }
+
+    let li_size: u64 = checked_mul_u64(w.levels.len(), KTX2_LEVEL_INDEX_ENTRY_LEN)?
+    let prefix_size: u64 = checked_add_u64(KTX2_HEADER_LEN, li_size)?
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix_size + 256u64)
+    out.resize(prefix_size, 0u8)
+
+    // 1. Write DFD section (4-byte aligned, starts immediately after level index which is 8B aligned).
+    let dfd_off: u64 = out.len()
+    let basic_block_size_u64: u64 = DFD_BLOCK_HEADER_LEN
+        + DFD_BASIC_FIXED_LEN
+        + w.dfd_samples.len() * DFD_SAMPLE_LEN
+    if basic_block_size_u64 > std.u16.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    let dfd_total_size_u64: u64 = 4u64 + basic_block_size_u64
+    if dfd_total_size_u64 > std.u32.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    out.push_u32_le(dfd_total_size_u64.to_u32())
+    // Basic DFD BlockHeader: vendor_id=0, descriptor_type=0, version=2, size
+    out.push_u32_le(0u32)
+    out.push_u16_le(DFD_VERSION_BASIC)
+    out.push_u16_le(basic_block_size_u64.to_u16())
+    // Basic DFD fixed body (16B)
+    out.push_byte(w.dfd_header.color_model)
+    out.push_byte(w.dfd_header.color_primaries)
+    out.push_byte(w.dfd_header.transfer_function)
+    out.push_byte(w.dfd_header.flags)
+    out.push_byte(w.dfd_header.texel_block_dims[0u64] - 1u8)
+    out.push_byte(w.dfd_header.texel_block_dims[1u64] - 1u8)
+    out.push_byte(w.dfd_header.texel_block_dims[2u64] - 1u8)
+    out.push_byte(w.dfd_header.texel_block_dims[3u64] - 1u8)
+    let bp_i: u64 = 0u64
+    while bp_i < 8u64 {
+        out.push_byte(w.dfd_header.bytes_planes[bp_i])
+        bp_i += 1u64
+    }
+    // Basic DFD samples (16B each)
+    let si: u64 = 0u64
+    while si < w.dfd_samples.len() {
+        let s: DfdSample = w.dfd_samples[si]
+        out.push_u16_le(s.bit_offset)
+        out.push_byte(s.bit_length - 1u8)
+        out.push_byte((s.channel_type & 0x0Fu8) | ((s.qualifiers & 0x0Fu8) << 4u8))
+        out.push_byte(s.sample_positions[0u64])
+        out.push_byte(s.sample_positions[1u64])
+        out.push_byte(s.sample_positions[2u64])
+        out.push_byte(s.sample_positions[3u64])
+        out.push_u32_le(s.lower)
+        out.push_u32_le(s.upper)
+        si += 1u64
+    }
+    let dfd_len: u64 = out.len() - dfd_off
+
+    // 2. Write KVD section sorted by UTF-8 key byte order with 4B zero padding.
+    let kvd_off: u64 = 0u64
+    let kvd_len: u64 = 0u64
+    let kvd_count: u64 = w.kvd.len()
+    if kvd_count > 0u64 {
+        // Compute insertion-sorted order of indices (keys are typically <= 16 entries).
+        let order: Vec<u64> = Vec.with_capacity<u64>(kvd_count)
+        let oi: u64 = 0u64
+        while oi < kvd_count {
+            order.push(oi)
+            oi += 1u64
+        }
+        let a: u64 = 1u64
+        while a < kvd_count {
+            let cur_idx: u64 = order[a]
+            let b: u64 = a
+            while b > 0u64 {
+                let prev_idx: u64 = order[b - 1u64]
+                if slice_cmp(w.kvd[prev_idx].key.view_of(), w.kvd[cur_idx].key.view_of()) > 0i32 {
+                    order[b] = prev_idx
+                    b -= 1u64
+                } else {
+                    break
+                }
+            }
+            order[b] = cur_idx
+            a += 1u64
+        }
+
+        pad_to_align(mut out, 4u64)?
+        kvd_off = out.len()
+        let ki: u64 = 0u64
+        while ki < kvd_count {
+            let idx: u64 = order[ki]
+            let kslice: [u8] = w.kvd[idx].key.view_of()
+            let vslice: [u8] = w.kvd[idx].value.view_of()
+            let entry_len: u64 = checked_add_u64(checked_add_u64(kslice.len(), 1u64)?, vslice.len())?
+            if entry_len > std.u32.MAX.to_u64() {
+                fail .IntegerOverflow
+            }
+            out.push_u32_le(entry_len.to_u32())
+            out.push_bytes(kslice)
+            out.push_byte(0u8)
+            out.push_bytes(vslice)
+            let pad: u64 = (4u64 - (entry_len % 4u64)) % 4u64
+            push_zero_pad(mut out, pad)
+            ki += 1u64
+        }
+        kvd_len = out.len() - kvd_off
+    }
+
+    // 3. Write SGD section (8-byte aligned when non-empty).
+    let sgd_off: u64 = 0u64
+    let sgd_len: u64 = w.sgd.len()
+    if sgd_len > 0u64 {
+        pad_to_align(mut out, 8u64)?
+        sgd_off = out.len()
+        out.push_bytes(w.sgd.view_of())
+    }
+
+    // 4. Write Mip Level Data from smallest mip (N-1) to largest mip (0) per KTX2 v2.0 spec.
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(w.levels.len())
+    let li_init: u64 = 0u64
+    while li_init < w.levels.len() {
+        offsets.push(0u64)
+        li_init += 1u64
+    }
+    let rev: u64 = w.levels.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        pad_to_align(mut out, level_align)?
+        offsets[rev] = out.len()
+        out.push_bytes(w.levels[rev].data.view_of())
+    }
+
+    // 5. Backpatch 80-byte Header and Level Index table.
+    if dfd_off > std.u32.MAX.to_u64() || kvd_off > std.u32.MAX.to_u64() || kvd_len > std.u32.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    let hdr: Ktx2Header = Ktx2Header {
+        vk_format: w.cfg.vk_format,
+        type_size: w.cfg.type_size,
+        pixel_width: w.cfg.pixel_width,
+        pixel_height: w.cfg.pixel_height,
+        pixel_depth: w.cfg.pixel_depth,
+        layer_count: w.cfg.layer_count,
+        face_count: w.cfg.face_count,
+        level_count,
+        supercompression_scheme: w.cfg.supercompression_scheme,
+        dfd_byte_offset: dfd_off.to_u32(),
+        dfd_byte_length: dfd_len.to_u32(),
+        kvd_byte_offset: kvd_off.to_u32(),
+        kvd_byte_length: kvd_len.to_u32(),
+        sgd_byte_offset: sgd_off,
+        sgd_byte_length: sgd_len,
+    }
+    let hdr_slice: [u8] = out.slice_mut(0u64, KTX2_HEADER_LEN)
+    hdr.write_into(mut hdr_slice)?
+
+    let idx_slice: [u8] = out.slice_mut(KTX2_HEADER_LEN, KTX2_HEADER_LEN + li_size)
+    let j: u64 = 0u64
+    while j < w.levels.len() {
+        let base: u64 = j * KTX2_LEVEL_INDEX_ENTRY_LEN
+        std.bytes.store_u64_le_slice(mut idx_slice, base, offsets[j])
+        std.bytes.store_u64_le_slice(mut idx_slice, base + 8u64, w.levels[j].data.len())
+        std.bytes.store_u64_le_slice(mut idx_slice, base + 16u64, w.levels[j].uncompressed_byte_length)
+        j += 1u64
+    }
+
+    out
+}
+
+/// Finalize and emit a canonical KTX2 v2.0 container as `Vec<u8>`.
+pub fn Ktx2Writer.finish(move w: Ktx2Writer) -> Vec<u8> fails { TextureError } {
+    w.finish_bytes()?.into_vec()
+}
