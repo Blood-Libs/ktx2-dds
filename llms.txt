@@ -1,0 +1,24 @@
+# ktx2-dds (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Khronos KTX2 (header, LevelIndex, DFD v1.3, KVD, SGD) & Microsoft DDS/DX10 (BC1-BC7/ASTC/mipmaps/cubemaps/arrays) GPU texture codecs & writers
+
+- Version: v0.1.0
+- Package name: ktx2_dds
+- Install: `blood pkg add github:Blood-Libs/ktx2-dds@v0.1.0 --name ktx2_dds`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/ktx2-dds
+- Docs: https://blood-libs.github.io/ktx2-dds/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.185 ms vs Rust 0.186 ms (1.00x Rust/Blood)
+- WASM32: Blood 0.187 ms vs Rust 0.189 ms
+- Native ELF: Blood 154.3 KiB vs Rust 316.1 KiB (-51%)
+- Peak RSS: Blood 1864 KiB vs Rust 2164 KiB (-14%)
+
+## Modules (3 source files, 4993 LOC, 16 pub fn)
+- `dds.blood` (1431 LOC, 2 pub fn, 139 pub types)
+- `error.blood` (229 LOC, 12 pub fn, 6 pub types)
+- `ktx2.blood` (1779 LOC, 2 pub fn, 212 pub types)
