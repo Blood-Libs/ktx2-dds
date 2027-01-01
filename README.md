@@ -1,8 +1,18 @@
 # `ktx2_dds` — Pure Blood Zero-Alloc Khronos KTX2 & Microsoft DDS / DX10 GPU Texture Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ktx2-dds@v0.1.0 --name ktx2_dds` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ktx2-dds/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ktx2-dds/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ktx2-dds@v0.1.0 --name ktx2_dds`
+> **Docs & Benchmarks:** [blood-libs.github.io/ktx2-dds/](https://blood-libs.github.io/ktx2-dds/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.185 ms | 0.186 ms | **Blood 1.00× faster** |
+| WASM32 `Oz` gz | 5.7 KiB | 16.7 KiB | -66% |
+| Native ELF / RSS | 154.3 KiB / 1864 KiB | 316.1 KiB / 2164 KiB | -51% ELF |
+| LLVM Tests | 38/38 passed (0.79s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary codec for the two industry-standard GPU texture container
 formats (**Vulkan, DirectX, WebGPU, OpenGL, Unreal, Unity, Bevy**) in pure **Blood `v0.0.26`**,
