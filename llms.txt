@@ -22,3 +22,6 @@
 - `dds.blood` (1431 LOC, 2 pub fn, 139 pub types)
 - `error.blood` (229 LOC, 12 pub fn, 6 pub types)
 - `ktx2.blood` (1779 LOC, 2 pub fn, 212 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
